@@ -65,7 +65,8 @@ priv fn menu_keys(a: App, m: CardMenu, mut v: ui.View<Msg>) {
 priv fn menu_letter(mut v: ui.View<Msg>, r: Row) {
     if r.deed == .Recycle { v.key(.Delete, ui.Mods {}, .Menu(.Run(r.deed))); v.key(.Backspace, ui.Mods {}, .Menu(.Run(r.deed))); return }
     if r.hint.len() != 1 { return }
-    v.key(.Char { ch: std.text.ascii_lower_str(r.hint).byte(0).to_u32() }, ui.Mods {}, .Menu(.Run(r.deed)))
+    // Caps Lock sends the capital.
+    for key in [r.hint.clone(), std.text.ascii_lower_str(r.hint)] { v.key(.Char { ch: key.byte(0).to_u32() }, ui.Mods {}, .Menu(.Run(r.deed))) }
 }
 
 priv fn menu_list(a: App, m: CardMenu, mut v: ui.View<Msg>, key: str, r: ui.Rect, row: f32, deep: bool) {
@@ -74,9 +75,10 @@ priv fn menu_list(a: App, m: CardMenu, mut v: ui.View<Msg>, key: str, r: ui.Rect
     let h = r.h * (0.62 + 0.38 * k)
     let y = r.y - 8.0 * (1.0 - k)
     v.stack("$key-at", ui.Box { w: .Fixed(a.w), h: .Fixed(a.h), pad: ui.Insets { left: r.x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
-        if a.liquid { let _ = v.paint_rect(halo_mark(ui.Rect.new(r.x, y, r.w, h), k * (if deep { 0.35 } else { 0.55 }), false)) }
+        // The glow starts under the panel, whose corners are rounder.
+        if a.liquid { let _ = v.paint_rect(halo_mark(ui.Rect.new(r.x + 5.0, y + 5.0, r.w - 10.0, h - 10.0), k * (if deep { 0.35 } else { 0.55 }), false)) }
         let panel = v.style(ui.Style {
-            radius: 12.0, clip_children: true, border_w: 1.0, border: .Some(ink(0x7a2430, 0.95)), bg: .Some(ink(0x120b0d, 0.985))
+            radius: 12.0, clip_children: true, border_w: 1.0, border: .Some(ink(0x7a2430, 0.95)), bg: .Some(ink(0x120b0d, 1.0))
             shadow_blur: 30.0, shadow_dy: 12.0, shadow_alpha: 0.6, opacity: k
         })
         v.stack(key, ui.Box { w: .Fixed(r.w), h: .Fixed(h), style: panel, pad: ui.Insets.zero() }) { mut v =>
@@ -112,16 +114,16 @@ priv fn menu_head(a: App, m: CardMenu, mut v: ui.View<Msg>) {
             let name = fit(mut v, a.card_name(c), room, bold, .Middle)
             let _ = v.paint_text(name, ui.PaintText { at: ui.Rect.new(left, 8.0, room + 4.0, 20.0), color: ink(BONE, 1.0), font: bold })
             let big = ui.Font.sized(24.0, SERIF)
-            let _ = v.paint_text(size, ui.PaintText { at: ui.Rect.new(left, 26.0, room, 32.0), color: ink(BONE, 1.0), font: big })
+            let _ = v.paint_text(size, ui.PaintText { at: ui.Rect.new(left, 29.0, room, 32.0), color: ink(BONE, 1.0), font: big })
             let after = v.measure_text(size, big) + 10.0
             let part = fit(mut v, share, room - after, fine, .Middle)
-            let _ = v.paint_text(part, ui.PaintText { at: ui.Rect.new(left + after, 38.0, room - after + 4.0, 17.0), color: ink(BONE, 0.88), font: fine })
+            let _ = v.paint_text(part, ui.PaintText { at: ui.Rect.new(left + after, 41.0, room - after + 4.0, 17.0), color: ink(BONE, 0.88), font: fine })
             let line = a.card_kind(c)
             for more in [a.card_counts(c), a.card_age(c)] { if more != "" { line.push(" · $more") } }
             // Drop the counts first when all of it does not fit.
             if v.measure_text(line, fine) > room && a.card_age(c) != "" { line = "${a.card_kind(c)} · ${a.card_age(c)}" }
             let short = fit(mut v, line, room, fine, .Middle)
-            let _ = v.paint_text(short, ui.PaintText { at: ui.Rect.new(left, 61.0, room + 4.0, 17.0), color: ink(BONE, 0.82), font: fine })
+            let _ = v.paint_text(short, ui.PaintText { at: ui.Rect.new(left, 65.0, room + 4.0, 17.0), color: ink(BONE, 0.82), font: fine })
         }
     }
     v.describe(0, a.summary(c, m.bytes))

@@ -19,7 +19,8 @@ pub struct Row {
     deed: Deed
     label: str
     icon: str
-    /// The key that runs the row while the menu is open, or the size of a file.
+    /// The key that runs the row while the menu is open, or the size of a file. Digits need Shift
+    /// on some keyboards, so these are letters.
     hint: str = ""
     /// Starts a new group.
     first: bool = false
@@ -66,7 +67,7 @@ struct CardMenu {
 }
 
 pub const MENU_W: f32 = 312.0
-pub const MENU_HEAD: f32 = 92.0
+pub const MENU_HEAD: f32 = 97.0
 pub const MENU_PAD: f32 = 7.0
 pub const MENU_GAP: f32 = 9.0
 priv const MENU_EDGE: f32 = 8.0
@@ -202,7 +203,7 @@ pub fn App.card_rows(a: App, c: Card, files: Vec<u32>, similar: bool) -> Vec<Row
     if (dir || group) && folder != a.focus { out.push(Row { deed: .ZoomIn, label: if group { "Zoom in to ${a.short(folder)}" } else { "Zoom in" }, icon: "magnifyingglass", hint: "Z" }) }
     let outer = a.outer(c)
     if outer != NONE { out.push(Row { deed: .Outer, label: if outer == a.disk.parent(a.focus) { "Go up to ${a.short(outer)}" } else { "Zoom to ${a.short(outer)}" }, icon: "arrow.up", hint: "U" }) }
-    if a.flow.enabled && !a.reading && a.card_file(c, files) != NONE { out.push(Row { deed: .Trace, label: if dir { "Trace largest file in 3D" } else { "Trace in 3D" }, icon: "cube", hint: "3" }) }
+    if a.flow.enabled && !a.reading && a.card_file(c, files) != NONE { out.push(Row { deed: .Trace, label: if dir { "Trace largest file in 3D" } else { "Trace in 3D" }, icon: "cube", hint: "V" }) }
     if !group && !a.reading && !a.filters.trees && d.holder(c.node) is .Some(ix) {
         let k = d.items[ix].kind
         out.push(Row { deed: .Only, label: if a.filters.categories == k.bit() { "Show all categories" } else { "Show only ${k.label()}" }, icon: "slider.horizontal.3", hint: "F" })

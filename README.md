@@ -38,7 +38,7 @@ Use Windows 10 or 11 on x64 with AVX2. Extract the Windows zip from [Releases](h
 .\Leech.exe "D:\Projects"
 ```
 
-The Windows preview includes the live map with its liquid effects, the 3D view, search, filters, worktree inspection and **Show in File Explorer**. It skips reparse points and offline placeholders. Sizes are the space files take on the disk, so sparse and compressed files count for what they use, and a file with several hard links counts once.
+The Windows preview includes the live map with its liquid effects, the 3D view, search, filters, worktree inspection, **Show in File Explorer** and the [right-click menu](#right-click-a-card). It skips reparse points and offline placeholders. Sizes are the space files take on the disk, so sparse and compressed files count for what they use, and a file with several hard links counts once.
 
 Leech compiles its shaders at startup. If the graphics driver refuses them, it shows a plain flat map without 3D and says so below the map.
 
@@ -49,6 +49,33 @@ Cleanup works as on macOS: check folders, review their paths and combined size, 
 Leech draws the disk as it scans. Larger tiles use more space. Red shows folders worth a closer look, such as build output, package caches and local model downloads. Switch to **3D** to follow a large file through its parent folders. Each layer has its own size scale.
 
 ![Leech showing the path from a sample workspace to node_modules](docs/leech.png)
+
+## Right-click a card
+
+Right-click any card, on the flat map or in 3D, for a menu about that exact item. The Menu key and **Shift+F10** open it for the selected card. On a Mac, Control-click works too.
+
+![The menu of a node_modules folder](docs/menu.png)
+
+The header shows the name, size, share of the parent folder, category, age and the number of files and folders inside. Each card lists only what it can do.
+
+| Action | Key | |
+| --- | --- | --- |
+| Zoom in, Zoom to parent | Z, U | |
+| Trace in 3D | V | Follows the file, or the largest file of a folder. |
+| Show only this category | F | Again to show every category. |
+| Find folders with this name | S | For cleanup folders that share their name with others. |
+| Open | O | Not offered for programs, scripts and files without an extension. Show those in their folder instead. |
+| Show in File Explorer, Finder or folder | E | |
+| Open terminal here | T | macOS and Windows. |
+| Open in editor | D | Only for editors that Leech finds. With several, pick one from a list instead of the key. |
+| Copy | C, N, M | Full path, name or size summary. |
+| Largest files inside | | Goes to the file on the map. |
+| Properties | P | Windows. |
+| Rescan in a new window | R | Windows. Scans just this folder and leaves the current map alone. |
+| Add to cleanup selection | A | Again to take it out. |
+| Move to Recycle Bin or Trash | Del | Opens the same review as **Cleanup**. Nothing moves until you confirm. |
+
+Use the arrow keys, Enter and Escape, or press an action's key while the menu is open. Worktrees, single files and folders that Leech does not know as cleanup candidates have no cleanup actions, and the menu says why. The menu follows its card while a scan is running and closes when the card is gone.
 
 ## Find and review folders
 
@@ -106,8 +133,8 @@ blood check
 blood lint
 ```
 
-Run `./leech "$HOME" --time` to print scan statistics without opening a window. The optional `--render` mode writes raw BGRA frames to standard output. Use sample folders for recordings because paths and file names are visible.
+Run `./leech "$HOME" --time` to print scan statistics without opening a window. The optional `--render` mode writes raw BGRA frames to standard output, and its `menu` tour shows the right-click menu. Use sample folders for recordings because paths and file names are visible.
 
-Blood's UI library is in [`pkg`](pkg/README.md) with a small patch for Direct3D 12.
+Blood's UI library is in [`pkg`](pkg/README.md) with small patches for Direct3D 12 and right clicks.
 
 [MIT license](LICENSE). The code in `pkg` is Blood's, under [its own MIT license](pkg/LICENSE) and [third-party notices](pkg/THIRD-PARTY-NOTICES.md).

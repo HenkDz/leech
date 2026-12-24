@@ -409,3 +409,25 @@ test "a terminal and an editor get odd names as they are" {
         assert open_path("$root\\lost�.txt", false) == LOST && open_editor(Editor { name: "x", path: shell }, "$root\\lost�") == LOST
     } }
 }
+
+test "the second list follows the pointer down and waits for one that heads for it" {
+    let a = menu_app()
+    right_click(mut a, 1)
+    for _ in 0..30u64 { let _ = a.step_menu(0.02) }
+    let .Some(m) = a.menu.clone() else { assert false; return }
+    let p = a.menu_place(m)
+    let copy = for i in 0..m.rows.len() { if m.rows[i].deed == .CopyMenu { break i } } else { 0 }
+    let x = p.main.x + 90.0
+    let first = p.main.y + MENU_HEAD + row_top(m.rows, copy, p.row) + p.row * 0.5
+    let second = p.main.y + MENU_HEAD + row_top(m.rows, copy + 1, p.row) + p.row * 0.5
+    a.menu_act(.Aim { x, y: first })
+    if a.menu is .Some(now) { assert now.sub == Option.Some(copy) }
+    a.menu_act(.Aim { x: x - 1.0, y: second })
+    if a.menu is .Some(now) { assert now.sub != Option.Some(copy) }
+    a.menu_act(.Aim { x: x - 2.0, y: first })
+    if a.menu is .Some(now) { assert now.sub == Option.Some(copy) }
+    a.menu_act(.Aim { x: x + 60.0, y: second })
+    if a.menu is .Some(now) { assert now.sub == Option.Some(copy) }
+    for _ in 0..20u64 { let _ = a.step_menu(0.02) }
+    if a.menu is .Some(now) { assert now.sub != Option.Some(copy) } else { assert false }
+}
