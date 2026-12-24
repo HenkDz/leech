@@ -1,0 +1,158 @@
+/// Draws the menu of a card: a dark glass panel, with liquid behind the row under the pointer.
+namespace leech
+
+/// A bar of liquid of any height, like the ones of the categories.
+priv fn menu_mark(r: ui.Rect, share: f32, seed: u32, contact: f32, stir: f32, dim: f32, time: f32) -> ui.PaintRect {
+    ui.PaintRect {
+        at: r, material: VESSEL, radius: contact
+        border_w: 1.0 + time - std.f32.floor(time / 8.0) * 8.0
+        fill: ui.Color { r: share, g: 0.0, b: 0.0, a: dim }
+        border_color: ui.Color { r: 0.0, g: stir, b: 1024.0 + (seed % 32).to_f32(), a: 1.0 }
+    }
+}
+
+/// Liquid with the shaders, a plain red gradient without them.
+priv fn menu_liquid(a: App, mut v: ui.View<Msg>, w: f32, h: f32, share: f32, seed: u32, contact: f32, stir: f32, dim: f32) {
+    if share <= 0.004 { return }
+    if a.liquid { let _ = v.paint_rect(menu_mark(ui.Rect.new(0.0, 0.0, w, h), share, seed, contact, stir, dim, a.time)); return }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w * share, h), fill: ink(0x8d0f22, dim), radius: 7.0 })
+}
+
+/// Fast at first with a soft landing.
+priv fn soft(k: f32) -> f32 { 1.0 - (1.0 - k) * (1.0 - k) * (1.0 - k) }
+
+fn card_menu(a: App, mut v: ui.View<Msg>) {
+    let .Some(m) = a.menu.clone() else { return }
+    let p = a.menu_place(m)
+    v.stack("cardMenu", ui.Box { w: .Fixed(a.w), h: .Fixed(a.h), style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        menu_keys(a, m, mut v)
+        menu_list(a, m, mut v, "menu", p.main, p.row, false)
+        if m.sub.is_some() { menu_list(a, m, mut v, "more", p.sub, p.row, true) }
+    }
+    v.on_input() { move e =>
+        match e.kind {
+            .Move => .Send(.Menu(.Aim { x: e.x, y: e.y }))
+            .Down { button: .Left, .. } => .Send(.Menu(.Press { x: e.x, y: e.y, right: false }))
+            .Down { button: .Right, .. } => .Send(.Menu(.Press { x: e.x, y: e.y, right: true }))
+            .Up { button: .Right } => .Send(.Menu(.Drop { x: e.x, y: e.y }))
+            .Wheel { .. } => .Send(.Menu(.Close))
+            _ => .Pass
+        }
+    }
+}
+
+priv fn menu_keys(a: App, m: CardMenu, mut v: ui.View<Msg>) {
+    let plain = ui.Mods {}
+    v.key(.Down, plain, .Menu(.Next(true)))
+    v.key(.Up, plain, .Menu(.Next(false)))
+    v.key(.Tab, plain, .Menu(.Next(true)))
+    v.key(.Tab, ui.Mods { shift: true }, .Menu(.Next(false)))
+    v.key(.Home, plain, .Menu(.End(false)))
+    v.key(.End, plain, .Menu(.End(true)))
+    v.key(.Right, plain, .Menu(.Into))
+    v.key(.Left, plain, .Menu(.Back))
+    v.key(.Enter, plain, .Menu(.Enter))
+    v.key(.Space, plain, .Menu(.Enter))
+    v.key(.Escape, plain, .Menu(if m.sub.is_some() { .Back } else { .Close }))
+    v.key(.F { n: 10 }, ui.Mods { shift: true }, .Menu(.Close))
+    for r in m.rows {
+        menu_letter(mut v, r)
+        if r.deed.opens_list() { for s in a.card_subs(r.deed, m.files) { menu_letter(mut v, s) } }
+    }
+}
+
+/// The key in the hint of a row runs it, whichever list is open.
+priv fn menu_letter(mut v: ui.View<Msg>, r: Row) {
+    if r.deed == .Recycle { v.key(.Delete, ui.Mods {}, .Menu(.Run(r.deed))); v.key(.Backspace, ui.Mods {}, .Menu(.Run(r.deed))); return }
+    if r.hint.len() != 1 { return }
+    v.key(.Char { ch: std.text.ascii_lower_str(r.hint).byte(0).to_u32() }, ui.Mods {}, .Menu(.Run(r.deed)))
+}
+
+priv fn menu_list(a: App, m: CardMenu, mut v: ui.View<Msg>, key: str, r: ui.Rect, row: f32, deep: bool) {
+    let k = soft(if deep { m.sub_k } else { m.k })
+    // It runs down out of the card like a drop. Far below the pointer there is nothing to read yet.
+    let h = r.h * (0.62 + 0.38 * k)
+    let y = r.y - 8.0 * (1.0 - k)
+    v.stack("$key-at", ui.Box { w: .Fixed(a.w), h: .Fixed(a.h), pad: ui.Insets { left: r.x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        if a.liquid { let _ = v.paint_rect(halo_mark(ui.Rect.new(r.x, y, r.w, h), k * (if deep { 0.35 } else { 0.55 }), false)) }
+        let panel = v.style(ui.Style {
+            radius: 12.0, clip_children: true, border_w: 1.0, border: .Some(ink(0x7a2430, 0.95)), bg: .Some(ink(0x120b0d, 0.985))
+            shadow_blur: 30.0, shadow_dy: 12.0, shadow_alpha: 0.6, opacity: k
+        })
+        v.stack(key, ui.Box { w: .Fixed(r.w), h: .Fixed(h), style: panel, pad: ui.Insets.zero() }) { mut v =>
+            v.col("body", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h) }) { mut v =>
+                if !deep { menu_head(a, m, mut v) }
+                v.spacer("top", .Fill, .Fixed(MENU_PAD))
+                let rows: view Vec<Row> = if deep { m.subs } else { m.rows }
+                for i in 0..rows.len() {
+                    if i > 0 && rows[i].first {
+                        v.stack_at("line", i, ui.Box { w: .Fixed(r.w), h: .Fixed(MENU_GAP) }) { mut v => let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(14.0, 4.0, r.w - 28.0, 1.0), fill: ink(0x6e2a35, 0.55) }) }
+                    }
+                    menu_row(a, m, mut v, rows[i], Spot { deep, row: i }, r.w, row, k)
+                }
+            }
+        }
+    }
+}
+
+priv fn menu_head(a: App, m: CardMenu, mut v: ui.View<Msg>) {
+    let c = m.card
+    let w = MENU_W - 2.0 * MENU_PAD
+    let bold = ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+    let fine = ui.Font.sized(11.5, ui.FACE_MEDIUM)
+    v.stack("head", ui.Box { w: .Fixed(MENU_W), h: .Fixed(MENU_HEAD), pad: ui.Insets { left: MENU_PAD, top: MENU_PAD, right: MENU_PAD, bottom: 0.0 } }) { mut v =>
+        let vessel = v.style(ui.Style { radius: 8.0, clip_children: true, bg: .Some(ink(0x1d1215, 1.0)), border_w: 1.0, border: .Some(ink(0x47222a, 1.0)) })
+        v.stack("vessel", ui.Box { w: .Fixed(w), h: .Fixed(MENU_HEAD - MENU_PAD), style: vessel }) { mut v =>
+            // The liquid shows the share of the folder around the card.
+            menu_liquid(a, mut v, w, MENU_HEAD - MENU_PAD, a.card_share(c, m.bytes) * soft(m.k), 7, 0.5, 0.0, 0.62)
+            let share = a.share_text(c, m.bytes)
+            let size = size_text(m.bytes)
+            let left: f32 = 12.0
+            let room = w - 2.0 * left
+            let name = fit(mut v, a.card_name(c), room, bold, .Middle)
+            let _ = v.paint_text(name, ui.PaintText { at: ui.Rect.new(left, 8.0, room + 4.0, 20.0), color: ink(BONE, 1.0), font: bold })
+            let big = ui.Font.sized(24.0, SERIF)
+            let _ = v.paint_text(size, ui.PaintText { at: ui.Rect.new(left, 26.0, room, 32.0), color: ink(BONE, 1.0), font: big })
+            let after = v.measure_text(size, big) + 10.0
+            let part = fit(mut v, share, room - after, fine, .Middle)
+            let _ = v.paint_text(part, ui.PaintText { at: ui.Rect.new(left + after, 38.0, room - after + 4.0, 17.0), color: ink(BONE, 0.88), font: fine })
+            let line = a.card_kind(c)
+            for more in [a.card_counts(c), a.card_age(c)] { if more != "" { line.push(" · $more") } }
+            // Drop the counts first when all of it does not fit.
+            if v.measure_text(line, fine) > room && a.card_age(c) != "" { line = "${a.card_kind(c)} · ${a.card_age(c)}" }
+            let short = fit(mut v, line, room, fine, .Middle)
+            let _ = v.paint_text(short, ui.PaintText { at: ui.Rect.new(left, 61.0, room + 4.0, 17.0), color: ink(BONE, 0.82), font: fine })
+        }
+    }
+    v.describe(0, a.summary(c, m.bytes))
+}
+
+priv fn menu_row(a: App, m: CardMenu, mut v: ui.View<Msg>, r: Row, at: Spot, wide: f32, h: f32, k: f32) {
+    let w = wide - 2.0 * MENU_PAD
+    let glows: view Vec<f32> = if at.deep { m.sub_glow } else { m.glow }
+    let glow = glows.get(at.row) ?? 0.0
+    let dead = r.deed == .Why
+    let danger = r.deed == .Recycle
+    v.row_at("row", at.row, ui.Box { w: .Fixed(wide), h: .Fixed(h), pad: ui.Insets.xy(MENU_PAD, 0.0) }) { mut v =>
+        v.stack(r.label, ui.Box { w: .Fixed(w), h: .Fixed(h - 1.0), style: v.style(ui.Style { radius: 7.0, clip_children: true, bg: .Some(ink(0x3a1119, glow * 0.8)) }) }) { mut v =>
+            if !dead { v.on_click(.Menu(.Touch(at))) }
+            menu_liquid(a, mut v, w, h - 1.0, soft(glow), at.row.to_u32() * 5 + 3, m.contact, m.stir, 0.35 + 0.6 * glow)
+            v.row("line", ui.Box { w: .Fixed(w), h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+                let bright: f32 = if dead { 0.62 } else { 0.90 + 0.10 * glow }
+                let tint = if danger && glow < 0.5 { 0xff7a80 } else { BONE }
+                let mark = v.style(ui.Style { color: .Some(ink(if dead { BONE } else if glow < 0.5 { 0xe8606c } else { BONE }, if dead { 0.5 } else { 1.0 })) })
+                v.system_symbol_styled("icon", r.icon, 18.0, 13.5, 0, .StyleInk, mark)
+                let size: f32 = if dead { 12.0 } else { 13.0 }
+                let face = ui.Font.sized(size, ui.FACE_MEDIUM)
+                let small = ui.Font.sized(11.0, ui.FACE_MEDIUM)
+                let end = if r.deed.opens_list() { 12.0 } else { v.measure_text(r.hint, small) }
+                let text = fit(mut v, r.label, w - 58.0 - end, face, .Middle)
+                v.text("label", text, v.style(ui.Style { font: face, color: .Some(ink(tint, bright)) }))
+                v.space()
+                if r.deed.opens_list() { v.system_symbol_styled("more", "chevron.right", 12.0, 9.0, 0, .StyleInk, font(mut v, 9.0, ui.FACE_REGULAR, 0.7)) }
+                else if r.hint != "" { v.text("hint", r.hint, v.style(ui.Style { font: small, color: .Some(ink(BONE, 0.58 + 0.32 * glow)) })) }
+            }
+        }
+        if dead { v.describe(ui.DISABLED, "") }
+    }
+}

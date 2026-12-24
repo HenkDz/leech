@@ -18,7 +18,7 @@ pub fn main() -> u8 {
         } else if !root.starts_with("/") { root = std.path.normalize(std.path.join(std.sys.Env.var("PWD") ?? "/", root)) }
         if !(std.sys.Fs.exists(root) ?? false) { std.sys.Stdio.eprintln("leech: $root does not exist"); return 1 }
         let now = seconds_now()
-        let app = App { place: short_place(root, home), whole: root == "/" || win && root.len() == 3 && root.ends_with(":/"), disk: Disk.new(real_root(root), now), space: space_of(root) }
+        let app = App { place: short_place(root, home), whole: root == "/" || win && root.len() == 3 && root.ends_with(":/"), disk: Disk.new(real_root(root), now), space: space_of(root), tools: find_tools() }
         if args.len() > 1 && args[1] == "--render" { return leech.shots.run(move app, args.view_of()[2..args.len()]) }
         if args.len() > 1 && args[1] == "--time" { return time_scan(app.disk.root, now) }
         let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
@@ -29,7 +29,8 @@ pub fn main() -> u8 {
         scope {
             // The COM vtable calls must sit inside std.Unsafe.
             let keep = protected_now()
-            let worker = fork { provide { std.Unsafe } { provide { Com } { work_off(jobs, results, keep) } } }
+            let tools = app.tools.clone()
+            let worker = fork { provide { std.Unsafe } { provide { Com } { work_off(jobs, results, keep, tools) } } }
             code = window(move app, jobs, results)
             jobs.close()
             worker.join_ok()
@@ -101,7 +102,7 @@ fn same_folder(path: str, identity: FolderId) -> bool needs { std.os.Libc } {
 }
 
 /// Runs the slow desktop tools away from the window's thread.
-fn work_off(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>, keep: Protected) needs { std.sys.Process, std.sys.Fs, std.os.Libc, Folder, Shell, Com, std.Unsafe } {
+fn work_off(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>, keep: Protected, tools: Tools) needs { std.sys.Process, std.sys.Fs, std.os.Libc, Folder, Shell, Com, std.Unsafe } {
     loop {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
         match move job {
@@ -122,10 +123,15 @@ fn work_off(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>, keep: 
             }
             .Reveal { path } => {
                 if std.os.target_os() == 2 {
-                    let _ = run_tool("C:\\Windows\\explorer.exe", ["/select,", usual_path(path)])
+                    let _ = results.try_send(.Told { text: if path.contains("�") { LOST } else { windows_reveal(path) } })
                 } else { reveal_path(path) }
             }
             .OpenFolder { path } => { let _ = run_tool("/usr/bin/open", ["-a", "Finder", usual_path(path)]) }
+            .Open { path, dir } => { let _ = results.try_send(.Told { text: open_path(usual_path(path), dir) }) }
+            .Terminal { path } => { let _ = results.try_send(.Told { text: open_terminal(tools, usual_path(path)) }) }
+            .Edit { editor, path } => { let _ = results.try_send(.Told { text: open_editor(tools.editors[editor], usual_path(path)) }) }
+            .Properties { path } => { let _ = results.try_send(.Told { text: windows_properties(path) }) }
+            .Window { path } => { let _ = results.try_send(.Told { text: open_window(usual_path(path)) }) }
         }
         continue()
     }
@@ -227,6 +233,7 @@ fn turn(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, scan: Scan, j
         if std.mem.replace(mut app.copy_path, .None) is .Some(path) {
             let _ = sh.clipboard_write(usual_path(path))
         }
+        if std.mem.replace(mut app.copy_text, .None) is .Some(text) { let _ = sh.clipboard_write(text) }
         let again = false
         for j in std.mem.replace(mut app.jobs, []) { if j is .Scan { again = true } else { let _ = jobs.try_send(j.clone()) } }
         if again { return true }

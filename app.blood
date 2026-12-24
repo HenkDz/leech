@@ -14,13 +14,15 @@ priv const EBB: f32 = 0.95
 /// While the disk is read, the map is laid out again this often, in seconds.
 priv const REFRESH: f32 = 0.16
 
-pub enum Job { Scan, Check { node: u32, path: str, online: bool }, Trash { node: u32, path: str, identity: FolderId }, Reveal { path: str }, OpenFolder { path: str } }
-pub enum Done { Checked { node: u32, review: Review }, Trashed { node: u32, problem: str } }
+pub enum Job { Scan, Check { node: u32, path: str, online: bool }, Trash { node: u32, path: str, identity: FolderId }, Reveal { path: str }, OpenFolder { path: str }
+    Open { path: str, dir: bool }, Terminal { path: str }, Edit { editor: u64, path: str }, Properties { path: str }, Window { path: str } }
+/// `Told` is a problem to show below the map.
+pub enum Done { Checked { node: u32, review: Review }, Trashed { node: u32, problem: str }, Told { text: str } }
 
 @derive(Eq) pub enum Msg {
     ToggleFolder(u32), ClearBulk, ReviewBulk, MoveBulk, CloseReport, FileLocation, ReviewList, ThreeD(bool), Replay, Pause, Detail, Large, Trace(u32), Release { x: f32, y: f32 },
     Trees(bool), CheckTree(bool), Search(str), Size(u64), StirCategory { kind: Kind, x: f32 }, Category(Kind), ResetFilters, Layout(bool), Sort, Page(bool), Locate,
-    Hover { x: f32, y: f32 }, Leave, Press { x: f32, y: f32 }, Go(u32), Up, Age(u64), Pick(u32), Drain, Reveal, OpenFolder, CopyPath, Rescan }
+    Hover { x: f32, y: f32 }, Leave, Press { x: f32, y: f32 }, Go(u32), Up, Age(u64), Pick(u32), Drain, Reveal, OpenFolder, CopyPath, Rescan, Menu(CardMsg) }
 
 /// The size of the whole volume and what is free on it, in bytes. Zero when unknown.
 @derive(Copy) pub struct Space { total: u64 = 0, free: u64 = 0 }
@@ -84,6 +86,13 @@ pub struct App {
     took: f32 = 0.0
     time: f32 = 0.0
     copy_path: Option<str> = .None
+    copy_text: Option<str> = .None
+    /// The open menu of a card, and the programs that it can start.
+    menu: Option<CardMenu> = .None
+    tools: Tools = Tools {}
+    /// A short message below the map and the seconds that it still shows.
+    said: str = ""
+    say_left: f32 = 0.0
     jobs: Vec<Job> = []
 }
 
@@ -98,6 +107,7 @@ fn App.map_rect(a: App) -> ui.Rect {
 
 pub fn App.resize(mut a: App, w: f32, h: f32) {
     if a.w == w && a.h == h { return }
+    a.menu = .None
     a.w = w
     a.h = h
     a.zoom = 1.0
@@ -134,6 +144,7 @@ fn App.lay_out(mut a: App, changed: bool) {
     a.cells = move next
     if changed { a.refresh_flow() } else { a.restack() }
     a.aim()
+    a.track_menu()
 }
 
 /// Points every cell's liquid at the share of the cell that is bloat.
@@ -181,10 +192,12 @@ pub fn App.take(mut a: App, move done: Done) {
             a.note = "${size_text(bytes)} is in the ${bin_name()}. Empty it to free the space."
             a.after_trash(bytes)
         }
+        .Told { text } => { if text != "" { a.say(text) } }
     }
 }
 
 fn App.after_trash(mut a: App, bytes: u64) {
+    a.menu = .None
     a.drained += bytes
     if a.flow.open { a.review = true }
     a.picked = .None
@@ -224,6 +237,7 @@ fn App.page_size(a: App) -> u64 {
 
 /// Moves the map to `node`, a folder inside or around the current one.
 fn App.go(mut a: App, node: u32) {
+    a.menu = .None
     a.armed = false
     if node == a.focus { a.restack(); return }
     let full = a.map_rect()
@@ -264,6 +278,7 @@ fn App.target(a: App, x: f32, y: f32) -> Option<u64> {
 }
 
 fn App.filter_changed(mut a: App) {
+    a.menu = .None
     a.picked = .None
     a.hover = .None
     a.note = ""
@@ -276,6 +291,16 @@ fn App.filter_changed(mut a: App) {
 
 pub fn App.act(mut a: App, msg: Msg) {
     if a.bulk.pending > 0 { return }
+    if msg is .Menu(m) { a.menu_act(m); return }
+    if a.menu.is_some() {
+        match msg {
+            // The press that opened the menu still sends its moves to the map.
+            .Hover { x, y } => { a.menu_act(.Aim { x: x + PAD, y: y + TOP_H }); return }
+            .Leave | .StirCategory { .. } => return
+            .Up => { a.menu = .None; return }
+            _ => { a.menu = .None }
+        }
+    }
     if !a.report.is_empty() {
         match msg {
             .CloseReport | .Up => { a.report = []; return }
@@ -295,6 +320,7 @@ pub fn App.act(mut a: App, msg: Msg) {
         }
     }
     match msg {
+        .Menu(_) => {}
         .ToggleFolder(node) => a.toggle_folder(node)
         .ClearBulk => { a.bulk = Bulk {} }
         .ReviewBulk => { if !a.bulk.nodes.is_empty() { a.bulk.review = true } }
@@ -554,6 +580,8 @@ fn App.advance_bars(mut a: App, dt: f32) -> bool {
 pub fn App.advance(mut a: App, dt: f32) -> bool {
     let moving = a.step_flow(dt) || a.reading
     if a.advance_bars(dt) { moving = true }
+    if a.step_menu(dt) { moving = true }
+    if a.say_left > 0.0 { a.say_left -= dt; moving = true }
     if a.reading {
         if a.stale > 0.0 {
             a.stale += dt

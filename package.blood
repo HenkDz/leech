@@ -2,8 +2,8 @@ Package {
     name: "leech"
     entry: "leech.main"
     ffi: Ffi { symbols: ["blood_mac_register_material", "blood_win_register_material", "getattrlistbulk", "statfs", "GetFileAttributesW", "CreateFileW", "GetFileInformationByHandleEx", "CloseHandle", "GetCompressedFileSizeW", "GetLastError", "GetDiskFreeSpaceExW", "GetFileInformationByHandle",
-        "CoInitializeEx", "CoUninitialize", "CoCreateInstance", "CoTaskMemAlloc", "CoTaskMemFree", "SHCreateItemFromParsingName", "leech_sink_*", "@indirect"]
-        windows: Link { libs: ["ole32", "shell32"] } }
+        "CoInitializeEx", "CoUninitialize", "CoCreateInstance", "CoTaskMemAlloc", "CoTaskMemFree", "SHCreateItemFromParsingName", "ILCreateFromPathW", "ILFree", "SHOpenFolderAndSelectItems", "ShellExecuteExW", "AssocIsDangerous", "CreateProcessW", "SetEnvironmentVariableW", "leech_sink_*", "@indirect"]
+        windows: Link { libs: ["ole32", "shell32", "shlwapi"] } }
     // Blood's UI library, from pkg. See pkg/README.md.
     deps: [Dep { name: "ui", allow_ffi: true }, Dep { name: "ui.tokens" }]
 }

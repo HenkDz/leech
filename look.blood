@@ -55,23 +55,31 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
     }
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Up)
     v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, .Rescan)
-    v.row("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ink(BG, 1.0)) }) }) { mut v =>
-        v.col("left", ui.Box { w: .Fixed(mw + PAD), h: .Fill, pad: ui.Insets { left: PAD } }) { mut v =>
-            crumbs(a, mut v, mw)
-            v.stack("map", ui.Box { w: .Fixed(mw), h: .Fixed(mh), style: v.style(ui.Style { clip_children: true }) }) { mut v => map(a, mut v, mw, mh) }
-            v.on_input() { move e =>
-                match e.kind {
-                    .Move => .Send(.Hover { x: e.x, y: e.y })
-                    .Up { button: .Left } => .Send(.Release { x: e.x, y: e.y })
-                    .Cancel => .Send(.Leave)
-                    .Leave => .Send(.Leave)
-                    .Down { button: .Left, .. } => .Send(.Press { x: e.x, y: e.y })
-                    _ => .Pass
+    v.key(ui.KeyIn.F { n: 10 }, ui.Mods { shift: true }, .Menu(.Key))
+    v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ink(BG, 1.0)) }) }) { mut v =>
+            v.col("left", ui.Box { w: .Fixed(mw + PAD), h: .Fill, pad: ui.Insets { left: PAD } }) { mut v =>
+                crumbs(a, mut v, mw)
+                v.stack("map", ui.Box { w: .Fixed(mw), h: .Fixed(mh), style: v.style(ui.Style { clip_children: true }) }) { mut v => map(a, mut v, mw, mh) }
+                v.on_input() { move e =>
+                    // A Mac with one button right-clicks with Control.
+                    let second = std.os.target_os() == 1 && e.mods.ctrl
+                    match e.kind {
+                        .Move => .Send(.Hover { x: e.x, y: e.y })
+                        .Up { button: .Left } => .Send(.Release { x: e.x, y: e.y })
+                        .Up { button: .Right } => .Send(.Menu(.Drop { x: e.x + PAD, y: e.y + TOP_H }))
+                        .Cancel => .Send(.Leave)
+                        .Leave => .Send(.Leave)
+                        .Down { button: .Right, .. } => .Send(.Menu(.At { x: e.x, y: e.y }))
+                        .Down { button: .Left, .. } => if second { .Send(.Menu(.At { x: e.x, y: e.y })) } else { .Send(.Press { x: e.x, y: e.y }) }
+                        _ => .Pass
+                    }
                 }
+                foot(a, mut v, mw)
             }
-            foot(a, mut v, mw)
+            panel(a, mut v)
         }
-        panel(a, mut v)
+        card_menu(a, mut v)
     }
 }
 
@@ -190,10 +198,10 @@ priv fn vessels(a: App, mut v: ui.View<Msg>, cs: [Cell], from: ui.Rect, to: ui.R
         let k = alpha * c.seen
         if k < 0.01 || !on_map(r, full) { continue }
         if !a.liquid {
-            windows_cell(mut v, c, r, k, a.hover == Option.Some(c.top) || a.picked == Option.Some(c.node))
+            windows_cell(mut v, c, r, k, a.lit(c) || a.picked == Option.Some(c.node))
             continue
         }
-        let _ = v.paint_rect(vessel_mark(c, r, k, a.hover == Option.Some(c.top) && c.node != REST, a.picked == Option.Some(c.node), a.time))
+        let _ = v.paint_rect(vessel_mark(c, r, k, a.lit(c), a.picked == Option.Some(c.node) || a.owns(c), a.time))
     }
     for c in cs {
         if !a.liquid { break }
@@ -205,7 +213,7 @@ priv fn vessels(a: App, mut v: ui.View<Msg>, cs: [Cell], from: ui.Rect, to: ui.R
     }
     for c in cs {
         if !a.liquid { break }
-        if a.picked == Option.Some(c.node) { let _ = v.paint_rect(halo_mark(carry(c.at, from, to), alpha * 0.6, true)) }
+        if a.picked == Option.Some(c.node) || a.owns(c) { let _ = v.paint_rect(halo_mark(carry(c.at, from, to), alpha * (if a.owns(c) { 0.9 } else { 0.6 }), true)) }
     }
     for c in cs {
         if c.group && !c.head || !c.group && (c.at.w < 46.0 || c.at.h < 22.0) { continue }
@@ -268,6 +276,10 @@ priv fn chain_name(d: Disk, c: Cell) -> str {
 
 priv fn foot(a: App, mut v: ui.View<Msg>, w: f32) {
     v.row("foot", ui.Box { h: .Fixed(FOOT_H), align: .Center, gap: 10.0 }) { mut v =>
+        if a.say_left > 0.0 {
+            v.text("said", fit(mut v, a.said, w - 20.0, ui.Font.sized(12.5, ui.FACE_SEMIBOLD), .Middle), font(mut v, 12.5, ui.FACE_SEMIBOLD, std.num.min(1.0, a.say_left * 3.0)))
+            return
+        }
         if a.flow.open || a.flow.replay {
             v.button_box("replay", if a.flow.overview { "Trace path" } else { "Replay path" }, .Fixed(86.0), .Fixed(26.0), control(mut v, false), .Replay)
             v.button_box("pause", if a.flow.paused { "Resume" } else { "Pause" }, .Fixed(64.0), .Fixed(26.0), control(mut v, false), .Pause)
@@ -748,7 +760,7 @@ priv fn trace_rect(d: Disk, layer: Layer, node: u32, detail: bool) -> Option<ui.
 priv fn cutaway(a: App, mut v: ui.View<Msg>, full: ui.Rect) {
     let k = a.flow.ease()
     let time = a.flow.clock
-    let node = a.hover ?? a.flow.pinned
+    let node = if a.menu is .Some(m) { a.card_node(m.card) } else { a.hover ?? a.flow.pinned }
     let points: Vec<(f32, f32)> = []
     let name_width: f32 = if full.w > 720.0 { 112.0 } else { 73.0 }
     for i in 0..a.flow.layers.len() {
@@ -773,7 +785,7 @@ priv fn cutaway(a: App, mut v: ui.View<Msg>, full: ui.Rect) {
             if c.depth == 0 { red = c.top }
             let active = red == layer.branch && !a.flow.large
             let large = c.node != REST && !a.disk.is_dir(c.node) && c.bytes >= 1_000_000_000
-            let flags: u32 = (c.top % 32) * 16 + (if active { 1 } else { 0 }) + (if a.hover == Option.Some(c.node) { 2 } else { 0 }) + (if large { 4 } else { 0 })
+            let flags: u32 = (c.top % 32) * 16 + (if active { 1 } else { 0 }) + (if a.owns(c) || a.menu.is_none() && a.hover == Option.Some(c.node) { 2 } else { 0 }) + (if large { 4 } else { 0 })
             let mark = flow_mark(bounds, time, w, h, flags.to_f32(), m.skew, m.slope, thickness)
             mark.radius = strength
             let _ = v.paint_rect(mark)
