@@ -4,6 +4,7 @@ on:
   push:
     paths: &windows_paths
       - '*.blood'
+      - 'pkg/**'
       - package.blood
       - package.lock
       - tools/windows.ps1

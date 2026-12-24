@@ -24,11 +24,11 @@ nix run . -- "$HOME"
 nix run . -- "$HOME" --time
 ```
 
-The flake supplies Blood 0.0.20, Clang, wgpu-native and the desktop tools. The graphical view needs a Vulkan driver and a Wayland or X11 session. On x86-64 the Blood compiler requires x86-64-v3. Tested on x86-64 NixOS with Wayland.
+The flake supplies Blood 0.0.22, Clang, wgpu-native and the desktop tools. The graphical view needs a Vulkan driver and a Wayland or X11 session. On x86-64 the Blood compiler requires x86-64-v3. Tested on x86-64 NixOS with Wayland.
 
-Linux uses flat tiles. The liquid effects and 3D view require Metal. Scans count allocated blocks, skip mounted subdirectories and do not follow directory symlinks. Scan each mounted volume separately. Reflinks can count more than once. The desktop actions use xdg-open and GIO Trash.
+Linux uses flat tiles. The liquid effects and 3D view need macOS or Windows. Scans count allocated blocks, skip mounted subdirectories and do not follow directory symlinks. Scan each mounted volume separately. Reflinks can count more than once. The desktop actions use xdg-open and GIO Trash.
 
-For local development with Blood 0.0.20 already installed, run `nix develop`, then `blood pkg fetch` and `blood test`.
+For local development with Blood 0.0.22 already installed, run `nix develop`, then `blood test`.
 
 ## Windows preview
 
@@ -38,7 +38,9 @@ Use Windows 10 or 11 on x64 with AVX2. Extract the Windows zip from [Releases](h
 .\Leech.exe "D:\Projects"
 ```
 
-The Windows preview includes the live flat map, search, filters, worktree inspection and **Show in File Explorer**. It skips reparse points and offline placeholders. Sizes are the space files take on the disk, so sparse and compressed files count for what they use, and a file with several hard links counts once. The 3D view requires macOS.
+The Windows preview includes the live map with its liquid effects, the 3D view, search, filters, worktree inspection and **Show in File Explorer**. It skips reparse points and offline placeholders. Sizes are the space files take on the disk, so sparse and compressed files count for what they use, and a file with several hard links counts once.
+
+Leech compiles its shaders at startup. If the graphics driver refuses them, it shows a plain flat map without 3D and says so below the map.
 
 Cleanup works as on macOS: check folders, review their paths and combined size, then confirm. Leech moves them to the Recycle Bin and shows a result for each folder. It never deletes permanently: when a folder is too large for the bin, or the drive has none, Leech leaves it in place and says so. It checks every path again right before the move and refuses links, drive roots, system folders and folders that changed since the scan.
 
@@ -63,23 +65,21 @@ Worktrees and individual large files are for inspection only. Run Git checks onl
 
 ## Build for Windows
 
-Use Blood 0.0.20 on Linux or macOS to generate the Windows build files.
+Use Windows x64 with PowerShell 7, the Visual Studio C++ tools, Clang and LLD 19 or later, and [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22). Put `blood`, `clang` and `lld-link` on `PATH`, then run this from the repository root.
 
-```sh
-blood pkg fetch
-blood build leech.main --release --emit-ir --target x86_64-pc-windows-msvc -o ir-win
+```powershell
+./tools/windows.ps1
 ```
 
-Copy the Blood distribution license and notices into that directory as shown in the [Windows workflow](.github/workflows/windows.yml). Transfer the directory and checkout to Windows. Run `./tools/windows.ps1` in PowerShell 7 with Clang, LLD and the Visual Studio C++ tools. The script builds the app and tests a scan and a Direct3D frame.
+The script writes **dist/Leech.exe**, then tests scans, a Direct3D frame and the window. It keeps its test folders in `../leech-win-test`. Pass `-Work` to choose another folder.
 
 ## Build for macOS
 
-Use an Apple silicon Mac with macOS 15 or later, Xcode Command Line Tools 16.3 or later and [Blood](https://blood-lang.org). The project pins Blood 0.0.20 and the UI library revision.
+Use an Apple silicon Mac with macOS 15 or later, Xcode Command Line Tools 16.3 or later and [Blood](https://blood-lang.org). The project pins Blood 0.0.22 and carries its own copy of the UI library.
 
 ```sh
 git clone https://github.com/cyriltovena/leech.git
 cd leech
-blood pkg fetch
 blood build leech.main --release -o leech
 ./leech "$HOME"
 ```
@@ -108,4 +108,6 @@ blood lint
 
 Run `./leech "$HOME" --time` to print scan statistics without opening a window. The optional `--render` mode writes raw BGRA frames to standard output. Use sample folders for recordings because paths and file names are visible.
 
-[MIT license](LICENSE)
+Blood's UI library is in [`pkg`](pkg/README.md) with a small patch for Direct3D 12.
+
+[MIT license](LICENSE). The code in `pkg` is Blood's, under [its own MIT license](pkg/LICENSE) and [third-party notices](pkg/THIRD-PARTY-NOTICES.md).
