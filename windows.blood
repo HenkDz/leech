@@ -1,4 +1,4 @@
-/// Win32 enumerates sizes and times with the name, so no per-file stat is necessary.
+/// Win32 lists allocated sizes, times and file IDs with the names, so no file is opened.
 namespace leech
 
 fn windows_root(path: str, cwd: str) -> str {
@@ -7,7 +7,9 @@ fn windows_root(path: str, cwd: str) -> str {
 }
 
 priv fn win_wide(path: str) -> Vec<u16> {
-    let units = std.utf16.utf8_to_utf16(std.text.replace(path, "/", "\\"))
+    let plain = std.text.replace(path, "/", "\\")
+    // Without this prefix Windows refuses paths of 260 units and folders close to that.
+    let units = std.utf16.utf8_to_utf16(if plain.len() >= 248 && plain.byte(1) == ':' { "\\\\?\\$plain" } else { plain })
     units.push(0)
     move units
 }
@@ -39,64 +41,166 @@ priv fn win_cargo_alias_marks(aliases: u16, cargo_file: bool, flags: u32) -> u16
     if cargo_file || (aliases & CARGO) != 0 { aliases } else { 0 }
 }
 
-fn Scan.list_windows(s: Scan, job: Work, mut me: Listed, mut mine: Vec<Work>, mut out: Batch) needs { std.os.Libc, Folder } {
+priv fn win_cache_tag(job: Work) -> bool needs { std.os.Libc } {
+    try {
+        let dir = std.os.DirFd.open_path_bytes(job.path.view_of(), false)?
+        defer std.os.DirFd.close_quiet(move dir)
+        valid_cache_tag(dir, 0)
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// One entry of a Windows folder listing. Its UTF-16 name is `raw[name_at..name_end]`.
+@derive(Copy) priv struct WinEntry {
+    /// Distance to the next entry, or 0 for the last one.
+    next: u64
+    modified: u32
+    size: u64
+    stored: u64
+    attrs: u32
+    id: (u64, u64)
+    name_at: u64
+    name_end: u64
+}
+
+/// `FileIdExtdDirectoryInfo`, and `FileIdBothDirectoryInfo` for drives without 128-bit file IDs.
+priv const WIN_LIST: u32 = 19
+priv const WIN_LIST_OLD: u32 = 10
+
+/// Decodes `FILE_ID_EXTD_DIR_INFO` or `FILE_ID_BOTH_DIR_INFO` at `at`.
+priv fn win_entry(raw: [u8], at: u64, kind: u32) -> WinEntry {
+    let name_at = at + if kind == WIN_LIST { 88 } else { 104 }
+    WinEntry {
+        next: std.bytes.load_u32_le(raw, at).to_u64()
+        modified: win_time(std.bytes.load_u32_le(raw, at + 28), std.bytes.load_u32_le(raw, at + 24))
+        size: std.bytes.load_u64_le(raw, at + 40), stored: std.bytes.load_u64_le(raw, at + 48)
+        attrs: std.bytes.load_u32_le(raw, at + 56)
+        id: if kind == WIN_LIST { (std.bytes.load_u64_le(raw, at + 80), std.bytes.load_u64_le(raw, at + 72)) } else { (0, 0) }
+        name_at, name_end: name_at + std.bytes.load_u32_le(raw, at + 60).to_u64()
+    }
+}
+
+priv const SEEN_SHARDS: u64 = 64
+
+/// A bitmap of file IDs in pieces of 32768 bits. `at` gives the first word of each piece.
+struct Seen { at: std.Map<(u64, u64), u64> = std.Map.new(), words: Vec<u64> = [] }
+
+/// Whether this is the first name of a file that the scan finds. A listing has no link count, and
+/// opening every file to read it would cost more than the scan. File IDs on NTFS are small
+/// dense numbers, so one bit for each is enough. The scan never leaves the volume of its root.
+fn Scan.first_name(s: Scan, id: (u64, u64)) -> bool {
+    if id.0 == 0 && id.1 == 0 { return true } // The drive has no file IDs, and so no hard links.
+    // The top 16 bits of an NTFS file ID count how often its record was used again.
+    let low = if id.0 == 0 { id.1 & 0xFFFF_FFFF_FFFF } else { id.1 }
+    let chunk = low >> 15
+    let word = (low >> 6) & 511
+    let bit = 1u64 << (low & 63).to_u32()
+    s.seen[(chunk ^ id.0) % SEEN_SHARDS].with(|mut m| {
+        let key = (id.0, chunk)
+        let base = m.at.lookup(key) ?? {
+            let end = m.words.len()
+            m.at.insert(key, end)
+            for _ in 0..512u64 { m.words.push(0) }
+            end
+        }
+        let first = (m.words[base + word] & bit) == 0
+        m.words[base + word] = m.words[base + word] | bit
+        first
+    })
+}
+
+/// The space a file takes. A listing knows this for ordinary, sparse and compressed files, but
+/// reports 0 for one that Windows stores compressed behind a filter, as `compact /exe` does.
+priv fn win_stored(e: WinEntry, path: str) -> u64 needs { Folder } {
+    if e.stored != 0 || e.size == 0 { return e.stored }
+    let wide = win_wide(path)
+    let high: u32 = 0
+    let low = Folder.stored_size(wide.view_of(), mut high)
+    if low == 0xFFFF_FFFF && Folder.last_error() != 0 { return 0 }
+    (high.to_u64() << 32) | low.to_u64()
+}
+
+fn Scan.list_windows(s: Scan, job: Work, mut buf: std.bytes.Bytes, mut me: Listed, mut mine: Vec<Work>, mut out: Batch) needs { std.os.Libc, Folder } {
     if std.os.target_os() != 2 { return }
     let folder = std.text.from_utf8_lossy(job.path.view_of())
     let wide = win_wide(folder)
-    if win_skip(Folder.attributes(wide.view_of())) { me.denied = true; return }
-    let prefix = if folder.ends_with("/") { folder.clone() } else { "$folder/" }
-    let pattern = win_wide("$prefix*")
-    let data = std.sys.WinFindDataW {
-        attrs: 0, creation_lo: 0, creation_hi: 0, access_lo: 0, access_hi: 0
-        write_lo: 0, write_hi: 0, size_hi: 0, size_lo: 0, reserved0: 0, reserved1: 0
-        file_name: [0u16; 260], alt_file_name: [0u16; 14]
-    }
-    let handle = Folder.first(pattern.view_of(), mut data)
+    // SYNCHRONIZE | READ_ATTRIBUTES | LIST_DIRECTORY, share all, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+    let handle = Folder.open_dir(wide.view_of(), 0x0010_0081, 7, 0, 3, 0x0220_0000, 0)
     if handle == 0xFFFF_FFFF_FFFF_FFFF { me.denied = Folder.last_error() != 2; return }
-    defer { let _ = Folder.close_find(handle) }
+    defer { let _ = Folder.close_dir(handle) }
+    let info = WinFileInfo {}
+    if Folder.handle_info(handle, mut info) == 0 || win_skip(info.attrs) || (info.attrs & 16) == 0 { me.denied = true; return }
+    // The folder's own identity, which cleanup compares before it moves the folder.
+    me.identity = win_identity(info)
+    let prefix = if folder.ends_with("/") { folder.clone() } else { "$folder/" }
     let aliases: u16 = 0
+    let kind = WIN_LIST
+    let begun = false
     loop {
         if s.stop.load(.Acquire) { break }
-        if !win_skip(data.attrs) {
-            let n: u64 = 0
-            while n < 260 && data.file_name[n] != 0 { n += 1 }
-            let name = try { std.utf16.utf16_to_utf8_strict(data.file_name[0..n])? } catch { std.Malformed { .. } => { me.denied = true; "" } }
-            if name != "" && name != "." && name != ".." && name != "$$Recycle.Bin" && name != "System Volume Information" {
-                let directory = (data.attrs & 16) != 0
-                let mark = mark_of(name, !directory)
-                me.marks = me.marks | mark
-                if directory {
-                    if ascii_name(name, "target") && name != "target" { aliases = aliases | WIN_CARGO_TARGET }
-                    let id = s.next_id.fetch_add(1, .Relaxed)
-                    out.add_kid(id, name, true, 0, 0)
-                    let path = std.bytes.Bytes.with_capacity(prefix.len() + name.len())
-                    path.push_str(prefix)
-                    path.push_str(name)
-                    mine.push(Work { id, path })
-                } else {
-                    if mark != CARGO && ascii_name(name, "cargo.toml") { aliases = aliases | CARGO }
-                    if mark == GIT {
-                        try {
-                            let dir = std.os.DirFd.open_path_bytes(job.path.view_of(), false)?
-                            defer std.os.DirFd.close_quiet(move dir)
-                            if linked_tree(dir) { me.marks = me.marks | LINKED }
-                        } catch { std.os.Errno { .. } => me.denied = true }
-                    }
-                    let size = (data.size_hi.to_u64() << 32) | data.size_lo.to_u64()
-                    let modified = win_time(data.write_hi, data.write_lo)
-                    me.files += 1
-                    me.newest = std.num.max(me.newest, modified)
-                    if size < BIG_FILE { me.loose += size } else {
-                        out.add_kid(s.next_id.fetch_add(1, .Relaxed), name, false, size, modified)
-                    }
-                }
-            }
+        let got = { let into: [u8] = buf.slice_mut(0, CHUNK); Folder.read_dir(handle, kind, mut into, CHUNK.to_u32()) }
+        if got == 0 {
+            let code = Folder.last_error()
+            if !begun && kind == WIN_LIST && code != 5 && code != 18 { kind = WIN_LIST_OLD; continue }
+            me.denied = me.denied || code != 18 // ERROR_NO_MORE_FILES
+            break
         }
-        if Folder.next_file(handle, mut data) == 0 { me.denied = me.denied || Folder.last_error() != 18; break }
+        begun = true
+        let raw: [u8] = buf.view_of()
+        let at: u64 = 0
+        loop {
+            let e = win_entry(raw, at, kind)
+            at += e.next
+            s.add_windows(job, prefix, e, raw, mut aliases, mut me, mut mine, mut out)
+            if e.next == 0 { break }
+            continue()
+        }
         continue()
     }
     if aliases != 0 && !me.denied && !s.stop.load(.Acquire) {
         me.marks = me.marks | win_cargo_alias_marks(aliases, (me.marks & CARGO) != 0, win_case_flags(wide.view_of()))
+    }
+}
+
+priv fn Scan.add_windows(s: Scan, job: Work, prefix: str, e: WinEntry, raw: [u8], mut aliases: u16, mut me: Listed, mut mine: Vec<Work>, mut out: Batch) needs { std.os.Libc, Folder } {
+    let units: Vec<u16> = []
+    let q = e.name_at
+    while q < e.name_end { units.push(raw[q].to_u16() | (raw[q + 1].to_u16() << 8)); q += 2 }
+    let name = try { std.utf16.utf16_to_utf8_strict(units.view_of())? } catch { std.Malformed { .. } => { me.denied = true; return } }
+    if name == "" || name == "." || name == ".." { return }
+    if win_skip(e.attrs) {
+        // Files in the cloud or offline would have to come back first. A link holds nothing itself.
+        if (e.attrs & 0x0044_1000) != 0 { me.skipped = true }
+        return
+    }
+    if name == "$$Recycle.Bin" || name == "System Volume Information" { return }
+    let directory = (e.attrs & 16) != 0
+    let mark = mark_of(name, !directory)
+    // Like the Unix scanners, only a regular CACHEDIR.TAG with the signature counts.
+    if mark != CACHE_TAG || !directory && win_cache_tag(job) { me.marks = me.marks | mark }
+    if directory {
+        if ascii_name(name, "target") && name != "target" { aliases = aliases | WIN_CARGO_TARGET }
+        let id = s.next_id.fetch_add(1, .Relaxed)
+        out.add_kid(id, name, true, 0, 0)
+        let path = std.bytes.Bytes.with_capacity(prefix.len() + name.len())
+        path.push_str(prefix)
+        path.push_str(name)
+        mine.push(Work { id, path })
+        return
+    }
+    if mark != CARGO && ascii_name(name, "cargo.toml") { aliases = aliases | CARGO }
+    if mark == GIT {
+        try {
+            let dir = std.os.DirFd.open_path_bytes(job.path.view_of(), false)?
+            defer std.os.DirFd.close_quiet(move dir)
+            if linked_tree(dir) { me.marks = me.marks | LINKED }
+        } catch { std.os.Errno { .. } => me.denied = true }
+    }
+    me.files += 1
+    me.newest = std.num.max(me.newest, e.modified)
+    let stored = win_stored(e, "$prefix$name")
+    let bytes = if stored > 0 && s.first_name(e.id) { stored } else { 0 }
+    if stored < BIG_FILE { me.loose += bytes } else {
+        out.add_kid(s.next_id.fetch_add(1, .Relaxed), name, false, bytes, e.modified)
     }
 }
 

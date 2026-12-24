@@ -50,7 +50,8 @@ test "a Rust build needs a regular Cargo manifest or its own cache tag" {
         for name in ["valid", "folder", "link"] { put("$root/$name/target/data")? }
         put("$root/valid/Cargo.toml")?
         std.sys.Fs.make_dir_all("$root/folder/Cargo.toml")?
-        assert run_tool("ln", ["-s", "$root/valid/Cargo.toml", "$root/link/Cargo.toml"]) == ""
+        if std.os.target_os() == 2 { assert dir_link("$root/valid", "$root/link/Cargo.toml") == "" }
+        else { assert run_tool("ln", ["-s", "$root/valid/Cargo.toml", "$root/link/Cargo.toml"]) == "" }
         let d = read_disk(root)
         assert d.items.len() == 1 && d.path(d.items[0].node) == "$root/valid/target"
         assert classify("target", "app", "src", CACHE_TAG, CARGO_NON_FILE, true) == Option.Some(Kind.Rust)
@@ -70,17 +71,25 @@ test "only a regular cache tag with the specified header identifies a cache" {
         std.sys.Fs.write("$root/valid/CACHEDIR.TAG", tag)?
         put("$root/invalid/CACHEDIR.TAG")?
         std.sys.Fs.write("$root/short/CACHEDIR.TAG", [83, 105, 103])?
-        assert run_tool("ln", ["-s", "$root/valid/CACHEDIR.TAG", "$root/linked/CACHEDIR.TAG"]) == ""
+        if std.os.target_os() == 2 { assert dir_link("$root/valid", "$root/linked/CACHEDIR.TAG") == "" }
+        else { assert run_tool("ln", ["-s", "$root/valid/CACHEDIR.TAG", "$root/linked/CACHEDIR.TAG"]) == "" }
         std.sys.Fs.make_dir_all("$root/directory/CACHEDIR.TAG")?
         let d = read_disk(root)
         assert d.items.len() == 1 && d.name(d.items[0].node) == "valid"
         let path = "$root/valid/CACHEDIR.TAG"
+        let exact: Vec<u8> = []
+        for i in 0..43u64 { exact.push(tag[i]) }
+        if std.os.target_os() == 2 {
+            // Windows enumerates names without file IDs, so only the header check applies there.
+            exact[42] = 0
+            std.sys.Fs.write(path, exact)?
+            assert read_disk(root).items.is_empty()
+            return
+        }
         let st = std.sys.zero_stat()
         assert std.os.lstat_code(path, mut st) == 0
         let ino = std.sys.stat_ino(st)
         assert run_tool("mv", [path.clone(), "$root/old-tag"]) == ""
-        let exact: Vec<u8> = []
-        for i in 0..43u64 { exact.push(tag[i]) }
         std.sys.Fs.write(path, exact)?
         let folder = std.os.DirFd.open_path_bytes(std.bytes.of_str("$root/valid").view_of(), false)?
         defer std.os.DirFd.close_quiet(move folder)
@@ -179,6 +188,43 @@ priv fn put(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write(path, Vec.filled<u8>(FILE, 7))?
 }
 
+/// Windows fixtures use the tools that ship with Windows, so the suite needs no POSIX layer.
+priv fn win_path(path: str) -> str { std.text.replace(path, "/", "\\") }
+
+priv fn win_cmd(args: Vec<str>) -> str needs { std.sys.Process } {
+    let all: Vec<str> = ["/d", "/c"]
+    for a in args { all.push(a.clone()) }
+    run_tool("C:\\Windows\\System32\\cmd.exe", all)
+}
+
+/// A second name for the same file.
+priv fn hard_link(target: str, link: str) -> str needs { std.sys.Process } {
+    if std.os.target_os() == 2 { win_cmd(["mklink", "/H", win_path(link), win_path(target)]) } else { run_tool("ln", [target.clone(), link.clone()]) }
+}
+
+/// A link that a scan must not follow: a symlink, or a junction on Windows, which needs no privilege.
+priv fn dir_link(target: str, link: str) -> str needs { std.sys.Process } {
+    if std.os.target_os() == 2 { win_cmd(["mklink", "/J", win_path(link), win_path(target)]) } else { run_tool("ln", ["-s", target.clone(), link.clone()]) }
+}
+
+priv fn make_old(paths: Vec<str>) -> str needs { std.sys.Process } {
+    if std.os.target_os() != 2 {
+        let args: Vec<str> = ["-t", "202401010000"]
+        for p in paths { args.push(p.clone()) }
+        return run_tool("touch", args)
+    }
+    let script = ""
+    for p in paths { script.push("(Get-Item -LiteralPath '${win_path(p)}').LastWriteTime = [datetime]'2024-01-01'; ") }
+    run_tool("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script])
+}
+
+/// Denies listing a folder to everyone, or lifts that again.
+priv fn deny(path: str, on: bool) -> str needs { std.sys.Process } {
+    if std.os.target_os() != 2 { return run_tool("chmod", [if on { "000" } else { "700" }, path.clone()]) }
+    let icacls = "C:\\Windows\\System32\\icacls.exe"
+    if on { run_tool(icacls, [win_path(path), "/deny", "*S-1-1-0:(OI)(CI)(RX)"]) } else { run_tool(icacls, [win_path(path), "/remove:d", "*S-1-1-0"]) }
+}
+
 priv fn read_disk(root: str) -> Disk needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock } {
     let d = Disk.new(root, seconds_now())
     d.nodes[0].role = PROJECT // The test folder is in a hidden folder, which normally holds no projects.
@@ -201,14 +247,15 @@ test "a real folder: totals, nesting, orphans, links, clones and removal" {
         for path in ["app/src/main.ts", "app/node_modules/a/index.js", "app/node_modules/a/node_modules/b/index.js", "gone/node_modules/c/index.js", "photos/target/one.jpg"] { put("$root/$path")? }
         for path in ["app/package.json", "app/node_modules/a/package.json", "gone/node_modules/c/package.json"] { std.sys.Fs.write("$root/$path", [123, 125])? }
         std.sys.Fs.make_dir_all("$root/gone/node_modules/c/node_modules/d")?
-        assert run_tool("ln", ["$root/photos/target/one.jpg", "$root/photos/linked.jpg"]) == ""
+        assert hard_link("$root/photos/target/one.jpg", "$root/photos/linked.jpg") == ""
         if std.os.target_os() == 1 {
             assert run_tool("/bin/cp", ["-c", "$root/photos/target/one.jpg", "$root/photos/cloned.jpg"]) == ""
         } else {
-            assert run_tool("ln", ["-s", "$root/photos", "$root/photos/loop"]) == ""
+            assert dir_link("$root/photos", "$root/photos/loop") == ""
         }
         let d = read_disk(root)
-        assert d.files == 10 && d.denied == 0
+        // Windows skips the junction. Unix counts the symlink as a file.
+        assert d.files == (if std.os.target_os() == 2 { 9 } else { 10 }) && d.denied == 0
         let all = d.bytes(0)
         assert all >= 5 * FILE && all < 6 * FILE
         assert d.items.len() == 1
@@ -251,7 +298,7 @@ test "the age filter keeps what nobody used for a while" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
         for path in ["old/package.json", "old/node_modules/a/index.js", "new/package.json", "new/node_modules/a/index.js"] { put("$root/$path")? }
-        assert run_tool("touch", ["-t", "202401010000", "$root/old/package.json", "$root/old/node_modules/a/index.js"]) == ""
+        assert make_old(["$root/old/package.json", "$root/old/node_modules/a/index.js"]) == ""
         let d = read_disk(root)
         let both = d.bloat(0)
         assert d.items.len() == 2 && both >= 2 * FILE
@@ -270,9 +317,9 @@ test "a denied child excludes only its enclosing cache until a complete rescan" 
         put("$root/.next/sub/private/data")?
         put("$root/.nuxt/file")?
         let path = "$root/.next/sub/private"
-        assert run_tool("chmod", ["000", path.clone()]) == ""
+        assert deny(path, true) == ""
         let d = read_disk(root)
-        assert run_tool("chmod", ["700", path.clone()]) == ""
+        assert deny(path, false) == ""
         assert d.denied == 1 && d.items.len() == 1
         assert d.name(d.items[0].node) == ".nuxt" && d.can_trash(d.items[0].node)
         let full = read_disk(root)
@@ -768,6 +815,15 @@ test "compact checkboxes, review and confirmation queue each folder once and rep
     a.take(.Trashed { node: 5, problem: "unavailable" })
     assert !a.busy && a.note.contains("1 failed") && a.bulk.nodes.is_empty()
     assert a.drained == 25_000_000 && a.disk.bytes(5) == 20_000_000 && a.results.len() == 4
+    // Each folder has its own result, which stays until the user closes it.
+    assert a.report.len() == 2 && a.report[0].path.ends_with("/project6") && a.report[0].problem == "" && a.report[0].bytes == 25_000_000
+    assert a.report[1].path.ends_with("/project5") && a.report[1].problem == "unavailable"
+    a.act(.ToggleFolder(4))
+    a.act(.Rescan)
+    assert a.bulk.nodes.is_empty() && a.jobs.len() == 2 && a.report.len() == 2
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    a.act(.CloseReport)
+    assert a.report.is_empty()
 }
 
 test "Windows root checks use whole folder names regardless of case" {
@@ -792,6 +848,15 @@ test "Windows uses the selected drive, normalizes separators and skips links and
     assert classify("go-build", "Local", "AppData", 0, 0, false) == Option.Some(Kind.Go)
 }
 
+/// The check each platform runs right before a move.
+priv fn unchanged(path: str, identity: FolderId) -> bool needs { std.os.Libc, Folder } {
+    if std.os.target_os() == 2 { windows_recheck(path, identity, Protected {}) == "" } else { same_folder(path, identity) }
+}
+
+priv fn move_dir(from: str, to: str) -> str needs { std.sys.Process } {
+    if std.os.target_os() == 2 { win_cmd(["move", win_path(from), win_path(to)]) } else { run_tool("mv", [from.clone(), to.clone()]) }
+}
+
 test "cleanup checks the scanned directory identity before moving a path" {
     provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("leech")?
@@ -806,30 +871,99 @@ test "cleanup checks the scanned directory identity before moving a path" {
         single.act(.Drain)
         let job = single.jobs[0]
         let .Trash { path, identity, .. } = job else { assert false; return }
-        assert same_folder(path, identity)
-        assert !same_folder(path, FolderId {})
-        assert !same_folder(path, FolderId { device: identity.device + 1, ..identity })
-        assert !same_folder(path, FolderId { ino: identity.ino + 1, ..identity })
-        assert !same_folder(path, FolderId { nanos: identity.nanos + 1, ..identity })
+        assert unchanged(path, identity)
+        assert !unchanged(path, FolderId {})
+        assert !unchanged(path, FolderId { device: identity.device + 1, ..identity })
+        assert !unchanged(path, FolderId { ino: identity.ino + 1, ..identity })
+        assert !unchanged(path, FolderId { nanos: identity.nanos + 1, ..identity })
         let a = App { place: root.clone(), disk: move d }
         let node = a.disk.items[0].node
         a.act(.ToggleFolder(node))
         a.act(.ReviewBulk)
         a.act(.MoveBulk)
-        assert a.jobs[0] is .Trash { identity: bulk_id, .. } && same_folder(path, bulk_id)
+        assert a.jobs[0] is .Trash { identity: bulk_id, .. } && unchanged(path, bulk_id)
         put("$root/.next/new-file")?
-        assert !same_folder(path, identity)
+        assert !unchanged(path, identity)
         let fresh = read_disk(root)
         let identity = fresh.items[0].identity
-        assert same_folder(path, identity)
-        assert run_tool("mv", [path.clone(), "$root/previous"]) == ""
-        assert !same_folder(path, identity)
-        assert run_tool("ln", ["-s", "$root/previous", path.clone()]) == ""
-        assert !same_folder(path, identity)
-        assert run_tool("mv", [path.clone(), "$root/link"]) == ""
+        assert unchanged(path, identity)
+        assert move_dir(path, "$root/previous") == ""
+        assert !unchanged(path, identity)
+        assert dir_link("$root/previous", path) == ""
+        assert !unchanged(path, identity)
+        assert move_dir(path, "$root/link") == ""
         put("$root/.next/new-data")?
-        assert !same_folder(path, identity)
+        assert !unchanged(path, identity)
     }
+}
+
+test "Windows cleanup refuses drive roots, system folders, profiles and links on the way" {
+    let system: Vec<str> = ["C:\\Windows", "C:\\Program Files\\"]
+    for p in ["C:", "C:/", "d:\\", "C:/windows", "c:\\WINDOWS\\Temp\\x", "C:/Program Files/app/node_modules", "D:/$$Recycle.Bin/S-1/x", "D:/System Volume Information/x"] { assert windows_protected(p, system) }
+    for p in ["C:/WindowsApps", "C:/src/Windows", "D:/work/node_modules"] { assert !windows_protected(p, system) }
+    if std.os.target_os() != 2 { return }
+    provide { std.sys.Host, std.os.Libc, Folder } {
+        let keep = protected_now()
+        assert keep.system_ids.len() > 0 && keep.home_id.ino != 0
+        for p in ["C:\\", "C:\\Windows\\Temp", "C:\\Program Files", "C:\\PROGRA~1\\x", "C:\\Users", win_path(keep.home), "\\\\server\\share\\x", "relative\\x"] {
+            let id = if win_stat(p) is .Some((id, _)) { id } else { FolderId {} }
+            assert windows_recheck(p, id, keep) != ""
+        }
+        let dir = std.r#test.TempDir.with_prefix("leech")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        put("$root/real/cache/file")?
+        let .Some((id, _)) = win_stat("$root/real/cache") else { assert false; return }
+        assert windows_recheck("$root/real/cache", id, keep) == ""
+        // The folder itself is unchanged, but a junction now leads to it.
+        assert dir_link("$root/real", "$root/way") == ""
+        assert windows_recheck("$root/way/cache", id, keep).contains("link")
+        // Whatever protects a folder protects what is inside it, however the path is spelled.
+        let .Some((above, _)) = win_stat("$root/real") else { assert false; return }
+        assert windows_recheck("$root/real/cache", id, Protected { system_ids: [above] }) != ""
+        assert windows_recheck("$root/real/cache", id, Protected { home_id: id }) != ""
+        let .Some((file, _)) = win_stat("$root/real/cache/file") else { assert false; return }
+        assert windows_recheck("$root/real/cache/file", file, keep) != ""
+    }
+}
+
+priv fn power(script: str) -> str needs { std.sys.Process } {
+    run_tool("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "$$ErrorActionPreference = 'Stop'; $script"])
+}
+
+/// Gives a file a large length without the space for it.
+priv fn make_sparse(path: str, size: str) -> str needs { std.sys.Process } {
+    power("Add-Type -Namespace L -Name N -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern bool DeviceIoControl(IntPtr h, uint c, IntPtr i, int n, IntPtr o, int m, out int r, IntPtr v);'.Replace([string][char]92, ''); $$f = [IO.File]::Open('${win_path(path)}', 'Open'); $$r = 0; if (-not [L.N]::DeviceIoControl($$f.SafeFileHandle.DangerousGetHandle(), 0x900C4, [IntPtr]::Zero, 0, [IntPtr]::Zero, 0, [ref]$$r, [IntPtr]::Zero)) { throw 'not sparse' }; $$f.SetLength($size); $$f.Close()")
+}
+
+/// Puts a folder back from the Recycle Bin, as Restore does in File Explorer.
+priv fn restore(path: str) -> str needs { std.sys.Process } {
+    let at = win_path(path)
+    // The bin knows the long path, and %TEMP% can be a short one. The random folder name identifies it.
+    power("$$tail = [IO.Path]::Combine((Split-Path -Leaf (Split-Path '$at')), (Split-Path -Leaf '$at')); $$bin = (New-Object -ComObject Shell.Application).Namespace(10); $$hit = @($$bin.Items() | Where-Object { [IO.Path]::Combine((Split-Path -Leaf $$_.ExtendedProperty('System.Recycle.DeletedFrom')), $$_.Name) -eq $$tail }); if ($$hit.Count -ne 1) { throw 'not in the bin' }; $$hit[0].InvokeVerb('undelete'); for ($$i = 0; $$i -lt 50 -and -not (Test-Path -LiteralPath '$at'); $$i++) { Start-Sleep -Milliseconds 100 }; if (-not (Test-Path -LiteralPath '$at')) { throw 'not restored' }")
+}
+
+test "the Recycle Bin takes a folder that can be restored and refuses what it would delete" {
+    assert recycle_allowed(0x80) && recycle_allowed(0x82) && !recycle_allowed(0) && !recycle_allowed(2)
+    if std.os.target_os() != 2 { return }
+    provide { std.Unsafe } { provide { std.sys.Host, Folder, Shell, Com } {
+        let dir = std.r#test.TempDir.with_prefix("leech")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        put("$root/node_modules/a b/index.js")?
+        assert windows_recycle("$root/node_modules") == ""
+        assert !std.sys.Fs.exists("$root/node_modules")?
+        assert restore("$root/node_modules") == ""
+        assert std.sys.Fs.exists("$root/node_modules/a b/index.js")?
+        assert windows_recycle("$root/missing") != ""
+        // A sparse file that claims more than any bin holds takes almost no real space.
+        put("$root/huge/file")?
+        let made = make_sparse("$root/huge/file", "8TB")
+        assert made == ""
+        let problem = windows_recycle("$root/huge")
+        assert problem.contains("permanently")
+        assert std.sys.Fs.exists("$root/huge/file")?
+    } }
 }
 
 test "folder shortcuts target the current map folder without an inspector" {
@@ -845,4 +979,79 @@ test "folder shortcuts target the current map folder without an inspector" {
     assert a.copy_path == Option.Some("/x")
     scene.input_with(mut a, .Key { key: .Char { ch: 'o' }, mods: ui.Mods { cmd: true } }, draw, test_action)
     assert a.jobs.len() == 1 && a.jobs[0] is .OpenFolder { path: "/x" }
+}
+
+test "a file ID counts once, whatever its volume calls it" {
+    if std.os.target_os() != 2 { return }
+    let s = Scan.new()
+    defer (move s).close()
+    assert s.first_name((0, 0)) && s.first_name((0, 0)) // no file IDs, so no hard links
+    for id in [(0u64, 5u64), (0, 6), (0, 5 + 32768), (0, 5 + 64 * 32768), (7, 5)] { assert s.first_name(id) && !s.first_name(id) }
+    // The top bits of an NTFS ID only count reuse of the record.
+    assert !s.first_name((0, 5 | (3 << 48)))
+}
+
+priv fn folder_size(d: Disk, path: str) -> u64 {
+    for i in 1..d.nodes.len() { if d.is_dir(i.to_u32()) && d.path(i.to_u32()) == path { return d.bytes(i.to_u32()) } }
+    0
+}
+
+test "Windows sizes count what a file takes on the disk" {
+    if std.os.target_os() != 2 { return }
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        for p in ["plain/one", "sparse/one", "ntfs/one", "exe/one", "away/target/one", "home/target/one"] { put("$root/$p")? }
+        for p in ["away", "home"] { std.sys.Fs.write("$root/$p/Cargo.toml", [10])? }
+        assert make_sparse("$root/sparse/one", "3TB") == ""
+        let compact = "C:\\Windows\\System32\\compact.exe"
+        assert run_tool(compact, ["/c", win_path("$root/ntfs/one")]) == ""
+        assert run_tool(compact, ["/c", "/exe:lzx", win_path("$root/exe/one")]) == ""
+        // The same file under two names in two folders.
+        assert hard_link("$root/plain/one", "$root/ntfs/two") == ""
+        assert run_tool("C:\\Windows\\System32\\attrib.exe", ["+O", win_path("$root/away/target/one")]) == ""
+        let d = read_disk(root)
+        assert folder_size(d, "$root/sparse") >= FILE && folder_size(d, "$root/sparse") < 2 * FILE
+        assert folder_size(d, "$root/exe") > 0 && folder_size(d, "$root/exe") < FILE / 4
+        let (plain, ntfs) = (folder_size(d, "$root/plain"), folder_size(d, "$root/ntfs"))
+        assert plain + ntfs >= FILE && plain + ntfs < FILE + FILE / 2
+        // An offline file is not read, not counted and keeps its cache out of cleanup.
+        assert folder_size(d, "$root/away/target") == 0 && folder_size(d, "$root/home/target") >= FILE
+        assert d.items.len() == 1 && d.path(d.items[0].node) == "$root/home/target"
+        assert d.denied == 0
+    }
+}
+
+test "the Windows shaders carry no Metal syntax" {
+    for source in [SHADER, FLOW_SHADER] {
+        let text = hlsl(source)
+        for word in ["[[", "device const", "fragment ", "in.iid", "in.pos,", "u.scale", "frag_pt", "discard_fragment", "QuadFOut", "\nconstant "] { assert !text.contains(word) }
+    }
+}
+
+test "Direct3D compiles every shader and a broken one leaves the flat map" {
+    if std.os.target_os() != 2 { return }
+    provide { ui.WindowHost, Skin } {
+        let sh = ui.Window.open(900.0, 640.0, "Leech", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless)
+        assert sh.is_open()
+        defer sh.close()
+        let a = project_folders()
+        assert !a.liquid && !a.flow.enabled
+        a.dress(sh)
+        assert a.liquid && a.flow.enabled
+        assert !wear(sh, FLOW, "fragment QuadFOut broken(", "broken") && !wear(sh, FLOW, SHADER, "missing_fs") && !wear(sh, 9, SHADER, "vessel_fs")
+        // Drawn with the shaders, then without them.
+        let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
+        for on in [true, false] {
+            a.liquid = on
+            a.flow.enabled = on
+            scene.invalidate()
+            let kind = scene.step_host_with(a, mut sh, draw)
+            assert sh.present_offscreen(mut scene, kind, true) >= 0
+        }
+        // Without the shaders, nothing can open the 3D view.
+        a.act(.ThreeD(true))
+        assert !a.flow.open
+    }
 }
