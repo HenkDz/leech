@@ -39,6 +39,14 @@ priv fn win_cargo_alias_marks(aliases: u16, cargo_file: bool, flags: u32) -> u16
     if cargo_file || (aliases & CARGO) != 0 { aliases } else { 0 }
 }
 
+priv fn win_cache_tag(job: Work) -> bool needs { std.os.Libc } {
+    try {
+        let dir = std.os.DirFd.open_path_bytes(job.path.view_of(), false)?
+        defer std.os.DirFd.close_quiet(move dir)
+        valid_cache_tag(dir, 0)
+    } catch { std.os.Errno { .. } => false }
+}
+
 fn Scan.list_windows(s: Scan, job: Work, mut me: Listed, mut mine: Vec<Work>, mut out: Batch) needs { std.os.Libc, Folder } {
     if std.os.target_os() != 2 { return }
     let folder = std.text.from_utf8_lossy(job.path.view_of())
@@ -64,7 +72,8 @@ fn Scan.list_windows(s: Scan, job: Work, mut me: Listed, mut mine: Vec<Work>, mu
             if name != "" && name != "." && name != ".." && name != "$$Recycle.Bin" && name != "System Volume Information" {
                 let directory = (data.attrs & 16) != 0
                 let mark = mark_of(name, !directory)
-                me.marks = me.marks | mark
+                // Like the Unix scanners, only a regular CACHEDIR.TAG with the signature counts.
+                if mark != CACHE_TAG || !directory && win_cache_tag(job) { me.marks = me.marks | mark }
                 if directory {
                     if ascii_name(name, "target") && name != "target" { aliases = aliases | WIN_CARGO_TARGET }
                     let id = s.next_id.fetch_add(1, .Relaxed)

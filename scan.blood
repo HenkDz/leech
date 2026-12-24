@@ -387,7 +387,9 @@ priv fn valid_cache_tag(dir: std.os.DirFd, ino: u64) -> bool needs { std.os.Libc
         defer std.os.close_quiet(move file)
         // Recheck the opened file, since the name can change after enumeration.
         let st = file.fstat()?
-        if ino == 0 || std.sys.stat_ino(st) != ino || (std.sys.stat_mode(st) & 0xF000) != 0x8000 { return false }
+        // Windows lists names without file IDs. Enumeration already skipped reparse points there.
+        let windows = std.os.target_os() == 2
+        if !windows && (ino == 0 || std.sys.stat_ino(st) != ino) || (std.sys.stat_mode(st) & 0xF000) != 0x8000 { return false }
         if std.os.target_os() == 1 && (std.sys.stat_flags(st) & DATALESS) != 0 { return false }
         let bytes = std.bytes.Bytes.zeroed(header.len())
         let n = { let buf: [u8] = bytes.slice_mut(0, header.len()); file.read(mut buf)? }
