@@ -191,8 +191,7 @@ fn window(move app: App, jobs: std.sync.Channel<Job>, results: std.sync.Channel<
     if !sh.is_open() { return 2 }
     defer sh.close()
     load_font(mut sh)
-    let _ = dress(sh)
-    app.flow.enabled = dress_flow(sh)
+    app.dress(sh)
     let scene = ui.Scene.open<Msg>(2048, w, h)
     app.act(.Rescan)
     let more = true

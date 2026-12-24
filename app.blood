@@ -39,6 +39,8 @@ pub struct App {
     disk: Disk
     review: bool = false
     flow: Flow = Flow {}
+    /// The map draws with the liquid shaders. Without them it shows flat boxes.
+    liquid: bool = metal()
     bars: [Bar; 15] = [Bar {}; 15]
     /// The disk is still being read.
     reading: bool = false

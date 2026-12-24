@@ -1,0 +1,46 @@
+/// The liquid and the 3D view on Direct3D 12. The shaders in liquid.blood are the only definition
+/// of the look: this turns the Metal text into HLSL, which the UI library compiles behind its own
+/// quad shader when the window opens. Both languages share most of their syntax, so only the entry
+/// points, the packed half floats and a few names differ.
+namespace leech
+
+priv const HLSL_HEAD: str = """
+#define mix lerp
+#define fract frac
+#define clip_reject clipped
+#define quad_over(c) (c)
+struct LeechQuad { float4 rect; float4 clip; uint flags; float4 radii; float4 border; float4 fill; float4 second_ink; };
+LeechQuad leech_quad(uint i) {
+    QuadInst raw = quads[i];
+    LeechQuad q;
+    q.rect = raw.rect;
+    q.clip = raw.clip;
+    q.flags = raw.flags;
+    q.radii = unpack_f16x4(raw.radii);
+    q.border = unpack_f16x4(raw.border);
+    q.fill = unpack_f16x4(raw.fill);
+    q.second_ink = unpack_f16x4(raw.second_ink);
+    return q;
+}
+"""
+
+priv const METAL_ENTRY: str = """
+(
+    QuadVOut in [[stage_in]], device const QuadInst *quads [[buffer(0)]], constant FrameUniforms &u [[buffer(1)]],
+    device const ClipRect *clips [[buffer(2)]], constant float2 &target_px [[buffer(4)]]
+) {
+"""
+
+/// Metal blends with a second colour output. Each material writes the alpha of its colour there, or
+/// 0 for light that only adds, so premultiplied alpha gives the same result from one output.
+fn hlsl(metal: str) -> str {
+    let out = metal.clone()
+    for swap in [
+        (METAL_ENTRY.trim(), "(QuadVOut inp) : SV_Target0 {"), ("fragment QuadFOut ", "float4 ")
+        ("device const QuadInst &q = quads[in.iid];", "LeechQuad q = leech_quad(inp.iid);")
+        ("frag_pt(in.pos, u.viewport_pt, target_px, u.scale)", "inp.pt"), ("in.pos", "inp.pos"), ("u.scale", "scale")
+        ("discard_fragment()", "discard"), ("QuadFOut { float4(c, 0.0f), float4(0.0f) }", "float4(c, 0.0f)")
+        ("constant float ", "static const float "), ("float3(0);", "float3(0, 0, 0);")
+    ] { out = std.text.replace(out, swap.0, swap.1) }
+    "$HLSL_HEAD$out"
+}

@@ -189,14 +189,14 @@ priv fn vessels(a: App, mut v: ui.View<Msg>, cs: [Cell], from: ui.Rect, to: ui.R
         let r = carry(c.at, from, to)
         let k = alpha * c.seen
         if k < 0.01 || !on_map(r, full) { continue }
-        if std.os.target_os() != 1 {
+        if !a.liquid {
             windows_cell(mut v, c, r, k, a.hover == Option.Some(c.top) || a.picked == Option.Some(c.node))
             continue
         }
         let _ = v.paint_rect(vessel_mark(c, r, k, a.hover == Option.Some(c.top) && c.node != REST, a.picked == Option.Some(c.node), a.time))
     }
     for c in cs {
-        if std.os.target_os() != 1 { break }
+        if !a.liquid { break }
         if c.group || c.level < 0.12 || c.at.w * c.at.h < 700.0 { continue }
         let r = carry(c.at, from, to)
         if !on_map(r, full) { continue }
@@ -204,7 +204,7 @@ priv fn vessels(a: App, mut v: ui.View<Msg>, cs: [Cell], from: ui.Rect, to: ui.R
         let _ = v.paint_rect(halo_mark(r, alpha * c.seen * (0.25 + 0.75 * std.num.min(c.level, 1.0)) * (0.30 + 0.70 * size), false))
     }
     for c in cs {
-        if std.os.target_os() != 1 { break }
+        if !a.liquid { break }
         if a.picked == Option.Some(c.node) { let _ = v.paint_rect(halo_mark(carry(c.at, from, to), alpha * 0.6, true)) }
     }
     for c in cs {
@@ -279,7 +279,9 @@ priv fn foot(a: App, mut v: ui.View<Msg>, w: f32) {
             return
         }
         let left = "Red is what your tools can build or download again."
-        if a.disk.denied > 0 && !a.reading {
+        // Only Windows expects the shaders and can still go without them.
+        if std.os.target_os() == 2 && !a.flow.enabled { left = "The graphics driver could not start the liquid effects and 3D view. This is the flat map." }
+        else if a.disk.denied > 0 && !a.reading {
             let count = count_text(a.disk.denied)
             left = if std.os.target_os() == 2 { "Windows could not read all entries in $count folders." } else if std.os.linux() { "Could not read all entries in $count folders." } else { "macOS kept $count folders private. Full Disk Access shows them." }
         }
@@ -326,7 +328,7 @@ priv fn panel(a: App, mut v: ui.View<Msg>) {
             if a.flow.enabled || std.os.target_os() != 1 {
                 v.stack("drop", ui.Box { w: .Fixed(drop), h: .Fixed(drop * 1.145) }) { mut v =>
                     let share = std.num.clamp(a.shown / std.num.max(1.0, d.bytes(a.focus).to_f64()), 0.0, 1.0)
-                    if std.os.target_os() != 1 { windows_drop(mut v, 0.0, 0.0, drop, share.to_f32()); return }
+                    if !a.flow.enabled { windows_drop(mut v, 0.0, 0.0, drop, share.to_f32()); return }
                     let _ = v.paint_rect(flow_mark(ui.Rect.new(0.0, 0.0, drop, drop * 1.145), if a.flow.open { a.flow.clock } else { a.time }, share.to_f32(), 0.0, -2.0, 0.0, 0.0, 0.0))
                 }
             }

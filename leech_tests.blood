@@ -1021,3 +1021,36 @@ test "Windows sizes count what a file takes on the disk" {
         assert d.denied == 0
     }
 }
+
+test "the Windows shaders carry no Metal syntax" {
+    for source in [SHADER, FLOW_SHADER] {
+        let text = hlsl(source)
+        for word in ["[[", "device const", "fragment ", "in.iid", "in.pos,", "u.scale", "frag_pt", "discard_fragment", "QuadFOut", "\nconstant "] { assert !text.contains(word) }
+    }
+}
+
+test "Direct3D compiles every shader and a broken one leaves the flat map" {
+    if std.os.target_os() != 2 { return }
+    provide { ui.WindowHost, Skin } {
+        let sh = ui.Window.open(900.0, 640.0, "Leech", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless)
+        assert sh.is_open()
+        defer sh.close()
+        let a = project_folders()
+        assert !a.liquid && !a.flow.enabled
+        a.dress(sh)
+        assert a.liquid && a.flow.enabled
+        assert !wear(sh, FLOW, "fragment QuadFOut broken(", "broken") && !wear(sh, FLOW, SHADER, "missing_fs") && !wear(sh, 9, SHADER, "vessel_fs")
+        // Drawn with the shaders, then without them.
+        let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
+        for on in [true, false] {
+            a.liquid = on
+            a.flow.enabled = on
+            scene.invalidate()
+            let kind = scene.step_host_with(a, mut sh, draw)
+            assert sh.present_offscreen(mut scene, kind, true) >= 0
+        }
+        // Without the shaders, nothing can open the 3D view.
+        a.act(.ThreeD(true))
+        assert !a.flow.open
+    }
+}
