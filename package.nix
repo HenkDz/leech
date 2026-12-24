@@ -4,20 +4,20 @@ let
   arm = pkgs.stdenv.hostPlatform.isAarch64;
   blood = pkgs.llvmPackages.stdenv.mkDerivation {
     pname = "blood";
-    version = "0.0.20";
+    version = "0.0.22";
     src = pkgs.fetchurl {
-      url = "https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-linux-${
+      url = "https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-${
         if arm then "arm64" else "x86_64"
       }.tar.gz";
       sha256 =
         if arm then
-          "0a743a752bc9577bb88f3b4a73ca159025f5397d893754c868adaec1799b280c"
+          "2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468"
         else
-          "84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7";
+          "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b";
     };
     sourceArchive = pkgs.fetchurl {
-      url = "https://codeload.github.com/anomalyco/blood/tar.gz/refs/tags/v0.0.20";
-      sha256 = "0jdrw924p8i2wghj354g0r20ijxb0f8841649l8l2pwha9r1jj7f";
+      url = "https://codeload.github.com/anomalyco/blood/tar.gz/refs/tags/v0.0.22";
+      sha256 = "ea5e116076cce0174282de8d9c7b2ba24ef6f4e2511085ef8c5291ae9c4f0fcb";
     };
     dontUnpack = true;
     dontFixup = true;
@@ -39,33 +39,18 @@ let
       pkgs.llvmPackages.clang
     ];
   };
-  deps =
-    pkgs.runCommand "leech-blood-deps"
-      {
-        nativeBuildInputs = [
-          blood
-          pkgs.git
-          pkgs.cacert
-        ];
-        outputHashMode = "recursive";
-        outputHash = "sha256-mg5X6a2OzMFkWhgIETDjn+4LxKBjDgz2RnL4R9rdDGY=";
-      }
-      ''
-        export HOME=$TMPDIR/home XDG_CACHE_HOME=$TMPDIR/cache
-        mkdir -p "$HOME"
-        cp ${./package.blood} package.blood
-        cp ${./package.lock} package.lock
-        blood pkg fetch
-        mv "$XDG_CACHE_HOME/blood/pkgs" "$out"
-        rm -rf "$out/git" "$out/ffi-symbols"
-      '';
 in
 pkgs.llvmPackages.stdenv.mkDerivation {
   pname = "leech";
   version = "unstable";
   src = lib.cleanSourceWith {
     src = ./.;
-    filter = p: t: t == "regular" && (lib.hasSuffix ".blood" p || baseNameOf p == "package.lock");
+    # The root .blood files, the lock, and the whole vendored UI library.
+    filter =
+      p: t:
+      p == toString ./pkg
+      || lib.hasPrefix "${toString ./pkg}/" p
+      || t == "regular" && (lib.hasSuffix ".blood" p || baseNameOf p == "package.lock");
   };
   nativeBuildInputs = [
     blood
@@ -76,10 +61,7 @@ pkgs.llvmPackages.stdenv.mkDerivation {
   BLOOD_CC = shell.BLOOD_CC;
   buildPhase = ''
     export HOME=$TMPDIR/home XDG_CACHE_HOME=$TMPDIR/cache
-    mkdir -p "$HOME" "$XDG_CACHE_HOME/blood"
-    cp -R ${deps} "$XDG_CACHE_HOME/blood/pkgs"
-    chmod -R u+w "$XDG_CACHE_HOME/blood/pkgs"
-    blood pkg fetch --offline
+    mkdir -p "$HOME" "$XDG_CACHE_HOME"
     blood build leech.main --release -o leech
   '';
   doCheck = true;
