@@ -31,7 +31,8 @@ $modules = (New-Item -Type Directory -Path "$sample/node_modules" -Force).FullNa
 [IO.File]::WriteAllBytes("$modules/bundle.js", [byte[]]::new(2000000))
 $null = New-Item -Type Directory -Force -Path "$sample/valid/target", "$sample/ordinary/target", "$sample/ordinary/Cargo.toml"
 [IO.File]::WriteAllText("$sample/valid/Cargo.toml", '[package]')
-[IO.File]::WriteAllText("$sample/valid/target/unit.o", 'valid')
+# NTFS allocates space for tiny files in steps of 8 bytes, so sizes in steps of 8 give exact totals.
+[IO.File]::WriteAllText("$sample/valid/target/unit.o", '8 bytes.')
 [IO.File]::WriteAllText("$sample/ordinary/target/unit.o", 'no')
 New-Item -Type Junction -Path "$sample/loop" -Target $sample | Out-Null
 function Invoke-LeechTest([string]$Arguments, [string]$OutputPath) {
@@ -42,7 +43,7 @@ function Invoke-LeechTest([string]$Arguments, [string]$OutputPath) {
 Invoke-LeechTest '--time' "$work/scan.txt"
 $result = Get-Content "$work/scan.txt" -Raw
 Write-Host $result
-if ($result -notmatch '^5 files,' -or $result -notmatch '2 items' -or $result -notmatch 'node_modules' -or $result -notmatch '(?m)^\s*5 B\t1\tRust builds\s*$') {
+if ($result -notmatch '^5 files,' -or $result -notmatch '2 items' -or $result -notmatch 'node_modules' -or $result -notmatch '(?m)^\s*8 B\t1\tRust builds\s*$') {
     throw 'Unexpected scan total or cleanup category'
 }
 $checkout = (New-Item -Type Directory -Path "$sample/feature").FullName
@@ -52,18 +53,18 @@ if ((Get-Content "$work/worktree.txt" -Raw) -notmatch '1 linked worktrees') { th
 # Cargo aliases belong to the containing directory, not to the volume or the scan root.
 & {
     $sample = Join-Path $work ("leech-cargo-case-" + [guid]::NewGuid())
-    foreach ($row in @(@('canonical','Cargo.toml','target',1), @('manifest','CARGO.TOML','target',2),
-                       @('output','Cargo.toml','TARGET',4), @('both','CaRgO.ToMl','TaRgEt',8),
-                       @('directory','CARGO.TOML','target',16), @('not-manifest','Cargo.toml','TARGET',32))) {
+    foreach ($row in @(@('canonical','Cargo.toml','target',8), @('manifest','CARGO.TOML','target',16),
+                       @('output','Cargo.toml','TARGET',32), @('both','CaRgO.ToMl','TaRgEt',64),
+                       @('directory','CARGO.TOML','target',128), @('not-manifest','Cargo.toml','TARGET',256))) {
         $project = Join-Path $sample $row[0]
         $target = (New-Item -ItemType Directory -Path "$project/$($row[2])" -Force).FullName
-        if ($row[3] -ge 16) { $null = New-Item -ItemType Directory -Path "$project/$($row[1])" }
+        if ($row[3] -ge 128) { $null = New-Item -ItemType Directory -Path "$project/$($row[1])" }
         else { [IO.File]::WriteAllText("$project/$($row[1])", '[package]') }
         [IO.File]::WriteAllBytes("$target/object", [byte[]]::new($row[3]))
     }
     if (![IO.File]::Exists("$sample/manifest/Cargo.toml") -or ![IO.Directory]::Exists("$sample/output/target")) { throw 'This smoke needs an ordinary case-insensitive directory' }
     Invoke-LeechTest '--time' "$work/cargo-case.txt"
-    if ((Get-Content "$work/cargo-case.txt" -Raw) -notmatch '(?m)^\s*15 B\t4\tRust builds\s*$') { throw 'Cargo name case or manifest type changed the scan totals' }
+    if ((Get-Content "$work/cargo-case.txt" -Raw) -notmatch '(?m)^\s*120 B\t4\tRust builds\s*$') { throw 'Cargo name case or manifest type changed the scan totals' }
 }
 
 # Use the software Direct3D adapter on runners without a physical GPU.
