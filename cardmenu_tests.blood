@@ -1,0 +1,433 @@
+namespace leech
+
+/// `/x` with a project `app`: a cleanup folder, a document, a program and small files.
+///   app/node_modules/{lib.bin, deep/}   app/report & 100% ü.txt   app/setup.exe   web/node_modules
+priv fn menu_disk() -> Disk {
+    let d = Disk.new("/x", 400 * 86400)
+    let old: u32 = 397 * 86400
+    d.merge(kids(0, [("app", true, 1, 0), ("web", true, 2, 0)], 0))
+    d.merge(kids(1, [("node_modules", true, 3, 0), ("report & 100% ü.txt", false, 4, 40_000_000), ("setup.exe", false, 5, 30_000_000)], 20_000_000))
+    d.merge(kids(2, [("node_modules", true, 6, 0)], 0))
+    d.merge(kids(3, [("lib.bin", false, 7, 60_000_000), ("deep", true, 8, 0)], 0))
+    d.merge(kids(8, [("model.dat", false, 9, 25_000_000)], 0))
+    d.merge(kids(6, [("other.bin", false, 10, 50_000_000)], 0))
+    for n in [3u32, 6] {
+        d.nodes[n.to_u64()].role = BLOAT
+        d.owner.insert(n, d.items.len().to_u32())
+        d.items.push(Item { node: n, kind: .Node })
+    }
+    for n in mut d.nodes { if n.newest == 0 { n.newest = old } }
+    d
+}
+
+priv fn kids(id: u32, list: Vec<(str, bool, u32, u64)>, loose: u64) -> Batch {
+    let b = Batch.new()
+    for k in list { b.add_kid(k.2, std.bytes.of_str(k.0).view_of(), k.1, k.3, 0) }
+    b.listed.push(Listed { id, loose, files: list.len().to_u32() + 3, newest: 0, marks: 0, kids_at: 0, kids_end: list.len().to_u32(), links_at: 0 })
+    b
+}
+
+priv fn menu_app() -> App {
+    let a = App { place: "/x", disk: menu_disk() }
+    a.tools = Tools { editors: [Editor { name: "VS Code", path: "code" }, Editor { name: "Zed", path: "zed" }], terminal: "wt.exe", windows: true }
+    a.flow.enabled = true
+    a.resize(1280.0, 800.0)
+    a.grew(false)
+    for _ in 0..90u64 { let _ = a.advance(0.02) }
+    a
+}
+
+/// The middle of the cell of a node, or a spot on the frame of a folder that has its own cells.
+priv fn spot_of(a: App, node: u32) -> (f32, f32) {
+    for i in 0..a.cells.len() {
+        let c = a.cells[i]
+        if c.node != node { continue }
+        if !c.group { return (c.at.x + c.at.w * 0.5, c.at.y + c.at.h * 0.5) }
+        return (c.at.x + 12.0, c.at.y + 8.0)
+    }
+    (-1.0, -1.0)
+}
+
+priv fn right_click(mut a: App, node: u32) {
+    let (x, y) = spot_of(a, node)
+    assert x >= 0.0
+    a.act(.Menu(.At { x, y }))
+    assert a.menu.is_some()
+}
+
+priv fn deeds(a: App) -> Vec<Deed> {
+    let out: Vec<Deed> = []
+    if a.menu is .Some(m) { for r in m.rows { out.push(r.deed) } }
+    out
+}
+
+priv fn reason(a: App) -> str {
+    if a.menu is .Some(m) { for r in m.rows { if r.deed == .Why { return r.label.clone() } } }
+    ""
+}
+
+priv fn hot(a: App) -> Option<Spot> { if a.menu is .Some(m) { m.hot } else { .None } }
+
+priv fn card_of(a: App) -> u32 { if a.menu is .Some(m) { m.card.node } else { NONE } }
+
+test "a cleanup folder gets every action, a plain folder no cleanup" {
+    let a = menu_app()
+    right_click(mut a, 3)
+    let got = deeds(a)
+    for d in [Deed.ZoomIn, .Outer, .Trace, .Only, .Similar, .Open, .Reveal, .Terminal, .EditorMenu, .CopyMenu, .LargestMenu, .Properties, .Window, .Select, .Recycle] { assert got.contains(d) }
+    assert card_of(a) == 3 && reason(a) == ""
+    right_click(mut a, 1)
+    got = deeds(a)
+    for d in [Deed.ZoomIn, .Trace, .Open, .Reveal, .Terminal, .LargestMenu, .Properties] { assert got.contains(d) }
+    // The parent of a top card is the folder on the map, which is the root here.
+    for d in [Deed.Outer, .Only, .Similar, .Select, .Recycle] { assert !got.contains(d) }
+    assert reason(a) == "Not a known cleanup folder"
+}
+
+test "a file opens in its app, a program is only shown" {
+    let a = menu_app()
+    right_click(mut a, 4)
+    let got = deeds(a)
+    for d in [Deed.Open, .Reveal, .Terminal, .Trace, .Properties] { assert got.contains(d) }
+    for d in [Deed.ZoomIn, .LargestMenu, .Window, .Select, .Recycle] { assert !got.contains(d) }
+    assert reason(a) == "Single files are for inspection only"
+    right_click(mut a, 5)
+    got = deeds(a)
+    assert !got.contains(.Open) && got.contains(.Reveal) && !got.contains(.Recycle)
+    // Not even a late key press or click starts it.
+    a.act(.Menu(.Run(.Open)))
+    assert a.jobs.is_empty() && a.menu.is_some()
+    a.act(.Menu(.Run(.Reveal)))
+    assert a.menu.is_none() && a.jobs.len() == 1 && a.jobs[0] is .Reveal { path: "/x/app/setup.exe" }
+}
+
+test "programs and scripts are known by every ending that Windows would run" {
+    for name in ["a.exe", "A.EXE", "a.txt.bat", "run.cmd", "x.ps1", "x.lnk", "x.url", "x.msi", "x.js", "x.vbs", "x.hta", "x.reg", "x.py", "x.jar", "x.sh", "x.command", "x.desktop", "x.scr", "trick.exe. ", "trick.exe..", "x.library-ms"] { assert runs(name) && !opens_safely(name) }
+    for name in ["Makefile", "tool", "ends.", ""] { assert !opens_safely(name) }
+    for name in ["photo.jpg", "a.mp4", "archive.zip", "notes.TXT", "exe.pdf", "ünï & 100%.docx"] { assert opens_safely(name) }
+}
+
+test "a group of small files leads to its folder" {
+    let a = menu_app()
+    let at: Option<Cell> = .None
+    for c in a.cells { if c.node == REST { at = .Some(c) } }
+    let .Some(c) = at else { assert false; return }
+    assert c.home == 1
+    a.act(.Menu(.At { x: c.at.x + 5.0, y: c.at.y + 5.0 }))
+    let got = deeds(a)
+    for d in [Deed.ZoomIn, .Open, .Terminal, .CopyMenu] { assert got.contains(d) }
+    for d in [Deed.Trace, .Reveal, .Properties, .Window, .LargestMenu, .Select, .Recycle, .Only, .Similar] { assert !got.contains(d) }
+    assert reason(a) == "Small files are grouped and stay in place"
+    a.act(.Menu(.Run(.Open)))
+    assert a.jobs.len() == 1 && a.jobs[0] is .Open { path: "/x/app", dir: true }
+}
+
+test "worktrees, parts of a cleanup folder, filtered folders and a running scan offer no cleanup" {
+    for k in [Kind.Tree, Kind.Trash] {
+        let a = with_item(k)
+        if k == .Tree { a.filters.trees = true; a.disk.measure(a.filters, 0) }
+        a.resize(1000.0, 700.0)
+        a.act(.Menu(.At { x: 200.0, y: 200.0 }))
+        assert card_of(a) == 1 && !deeds(a).contains(.Recycle) && !deeds(a).contains(.Select)
+        assert reason(a) == (if k == .Tree { "Worktrees are for inspection only" } else { "Empty the Trash yourself to free the space" })
+        for d in [Deed.Recycle, .Select] { a.act(.Menu(.Run(d))) }
+        assert a.bulk.nodes.is_empty() && a.jobs.is_empty()
+    }
+    let a = menu_app()
+    a.act(.Menu(.At { x: spot_of(a, 3).0, y: spot_of(a, 3).1 }))
+    a.act(.Menu(.Run(.ZoomIn)))
+    for _ in 0..90u64 { let _ = a.advance(0.02) }
+    assert a.focus == 3
+    right_click(mut a, 8)
+    assert reason(a) == "Part of node_modules, which goes as a whole" && !deeds(a).contains(.Recycle)
+    let b = menu_app()
+    b.filters.size = 4
+    b.disk.measure(b.filters, 0)
+    right_click(mut b, 3)
+    assert reason(b) == "Outside the current filters" && !deeds(b).contains(.Recycle)
+    let c = menu_app()
+    c.reading = true
+    right_click(mut c, 3)
+    assert reason(c) == "Cleanup is ready after the scan"
+    for d in [Deed.Recycle, .Select, .Trace, .Only, .Similar] { assert !deeds(c).contains(d) }
+}
+
+test "the bin action only opens the review, which still needs its own confirmation" {
+    let a = menu_app()
+    right_click(mut a, 3)
+    a.act(.Menu(.Run(.Recycle)))
+    assert a.menu.is_none() && a.jobs.is_empty() && !a.busy
+    assert a.bulk.review && a.bulk.nodes.len() == 1 && a.bulk.nodes[0] == 3
+    a.act(.MoveBulk)
+    assert a.busy && a.jobs.len() == 1 && a.jobs[0] is .Trash { node: 3, path: "/x/app/node_modules", .. }
+    // Nothing opens while a move runs.
+    a.act(.Menu(.At { x: 200.0, y: 200.0 }))
+    assert a.menu.is_none()
+    let b = menu_app()
+    right_click(mut b, 3)
+    b.act(.Menu(.Run(.Recycle)))
+    b.disk.remove(3)
+    b.act(.MoveBulk)
+    assert b.jobs.is_empty() && b.bulk.nodes.is_empty()
+}
+
+test "the menu adds to the cleanup selection, keeps it and takes it out again" {
+    let a = menu_app()
+    a.act(.ToggleFolder(6))
+    right_click(mut a, 3)
+    a.act(.Menu(.Run(.Select)))
+    assert a.bulk.nodes.len() == 2 && !a.bulk.review
+    right_click(mut a, 4)
+    a.act(.Menu(.Run(.CopyName)))
+    assert a.bulk.nodes.len() == 2 && a.copy_text == Option.Some("report & 100% ü.txt")
+    right_click(mut a, 3)
+    a.act(.Menu(.Run(.Select)))
+    assert a.bulk.nodes.len() == 1 && a.bulk.nodes[0] == 6 && a.jobs.is_empty()
+}
+
+test "explore actions zoom, filter, find and trace" {
+    let a = menu_app()
+    right_click(mut a, 3)
+    a.act(.Menu(.Run(.Outer)))
+    assert a.focus == 1
+    for _ in 0..90u64 { let _ = a.advance(0.02) }
+    right_click(mut a, 3)
+    a.act(.Menu(.Run(.Outer)))
+    assert a.focus == 0
+    for _ in 0..90u64 { let _ = a.advance(0.02) }
+    right_click(mut a, 3)
+    a.act(.Menu(.Run(.Only)))
+    assert a.filters.categories == Kind.Node.bit() && a.matches_only
+    for _ in 0..90u64 { let _ = a.advance(0.02) }
+    right_click(mut a, 3)
+    a.act(.Menu(.Run(.Only)))
+    assert a.filters.categories == 0 && !a.matches_only
+    for _ in 0..90u64 { let _ = a.advance(0.02) }
+    right_click(mut a, 3)
+    a.act(.Menu(.Run(.Similar)))
+    assert a.filters.query == "node_modules" && a.results.len() == 2
+    a.act(.ResetFilters)
+    for _ in 0..90u64 { let _ = a.advance(0.02) }
+    // The smallest file is not among the ones that the view traces by itself.
+    right_click(mut a, 5)
+    a.act(.Menu(.Run(.Trace)))
+    assert a.flow.open && a.flow.pinned == 5 && a.flow.files.contains(5)
+    for _ in 0..60u64 { let _ = a.advance(0.02) }
+    assert a.flow.pinned == 5 && a.flow.layers.len() == 2
+}
+
+test "the largest files inside lead to their place on the map" {
+    let a = menu_app()
+    right_click(mut a, 3)
+    let .Some(m) = a.menu.clone() else { assert false; return }
+    assert m.files.len() == 2 && m.files[0] == 7 && m.files[1] == 9
+    a.act(.Menu(.Run(.File(9))))
+    assert a.focus == 8 && a.picked == Option.Some(9u32)
+}
+
+test "copies keep the exact name and describe the card" {
+    let a = menu_app()
+    right_click(mut a, 4)
+    a.act(.Menu(.Run(.CopyPath)))
+    assert a.copy_path == Option.Some("/x/app/report & 100% ü.txt")
+    right_click(mut a, 3)
+    a.act(.Menu(.Run(.CopySummary)))
+    let text = a.copy_text ?? ""
+    assert text.starts_with("node_modules: 85 MB, 49% of app, node_modules, 9 files, 1 folder")
+    assert text.ends_with(if std.os.target_os() == 2 { "\n\\x\\app\\node_modules" } else { "\n/x/app/node_modules" })
+}
+
+test "every tile in 3D opens the menu for itself" {
+    let a = menu_app()
+    a.act(.ThreeD(true))
+    for _ in 0..90u64 { let _ = a.advance(0.02) }
+    let tried: u64 = 0
+    for i in 0..a.flow.layers.len() {
+        for c in a.flow.layers[i].tiles.clone() {
+            let (x, y) = a.plane(i).point(c.rect, a.map_rect())
+            let .Some(card) = a.flow_card(x, y) else { continue }
+            a.act(.Menu(.At { x, y }))
+            assert card_of(a) == card.node
+            if card.node == c.node { tried += 1 }
+        }
+    }
+    assert tried >= 4
+    // The view stays unfolded and the menu closes for a drag.
+    a.act(.Press { x: 400.0, y: 300.0 })
+    assert a.menu.is_none() && a.flow.open && a.flow.drag.is_some()
+    a.act(.Menu(.At { x: 400.0, y: 300.0 }))
+    assert a.menu.is_none()
+}
+
+test "the menu closes for a click elsewhere, a wheel, a resize and a rescan, and moves to another card" {
+    let a = menu_app()
+    right_click(mut a, 3)
+    let (x, y) = spot_of(a, 4)
+    a.act(.Menu(.Press { x: 1270.0, y: 10.0, right: false }))
+    assert a.menu.is_none() && a.picked.is_none() && a.focus == 0
+    right_click(mut a, 3)
+    let .Some(m) = a.menu.clone() else { assert false; return }
+    let p = a.menu_place(m)
+    if !(x + PAD >= p.main.x && x + PAD < p.main.x + p.main.w && y + TOP_H >= p.main.y && y + TOP_H < p.main.y + p.main.h) {
+        a.act(.Menu(.Press { x: x + PAD, y: y + TOP_H, right: true }))
+        assert card_of(a) == 4
+    }
+    a.act(.Menu(.Close))
+    assert a.menu.is_none()
+    right_click(mut a, 3)
+    a.resize(1200.0, 800.0)
+    assert a.menu.is_none()
+    for _ in 0..90u64 { let _ = a.advance(0.02) }
+    right_click(mut a, 3)
+    a.act(.Up)
+    assert a.menu.is_none()
+    right_click(mut a, 3)
+    a.act(.Rescan)
+    assert a.menu.is_none() && a.cells.is_empty()
+}
+
+test "the menu stays on its folder while a scan grows and closes when the folder is gone" {
+    let a = App { place: "/x", disk: Disk.new("/x", 0), reading: true }
+    a.disk.merge(kids(0, [("a", true, 1, 0), ("b", true, 2, 0)], 0))
+    a.disk.merge(kids(1, [("one.bin", false, 3, 30_000_000)], 0))
+    a.disk.merge(kids(2, [("two.bin", false, 4, 10_000_000)], 0))
+    a.resize(1280.0, 800.0)
+    a.lay_out(true)
+    for _ in 0..90u64 { let _ = a.advance(0.02) }
+    right_click(mut a, 2)
+    // The other folder overtakes it, so the cells change places under the menu.
+    a.disk.nodes[2].bytes += 90_000_000
+    a.disk.nodes[4].bytes += 90_000_000
+    a.disk.nodes[0].bytes += 90_000_000
+    a.lay_out(true)
+    assert card_of(a) == 2
+    if a.menu is .Some(m) { assert m.bytes == 100_000_000 }
+    a.disk.remove(2)
+    a.lay_out(true)
+    assert a.menu.is_none()
+}
+
+test "both lists stay inside the window at every corner and size" {
+    let a = menu_app()
+    for size in [(900.0f32, 640.0f32), (1280.0, 800.0), (2560.0, 1400.0)] {
+        a.resize(size.0, size.1)
+        for _ in 0..90u64 { let _ = a.advance(0.02) }
+        for at in [(0.0f32, 0.0f32), (size.0, 0.0), (0.0, size.1), (size.0, size.1), (size.0 * 0.5, size.1 * 0.5)] {
+            a.open_menu(Card { node: 3, home: 1 }, at.0, at.1, false)
+            let .Some(m) = a.menu.clone() else { assert false; return }
+            assert m.rows.len() >= 14
+            for i in 0..m.rows.len() {
+                m.sub = if m.rows[i].deed.opens_list() { .Some(i) } else { .None }
+                m.subs = a.card_subs(m.rows[i].deed, m.files)
+                let p = a.menu_place(m)
+                for r in [p.main, p.sub] { assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= size.0 && r.y + r.h <= size.1 }
+            }
+        }
+    }
+}
+
+test "arrow keys, Enter, Escape, the Menu key and letters work in the window" {
+    let a = menu_app()
+    let scene = ui.Scene.open<Msg>(4096, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let menu_key = ui.Input.Key { key: .F { n: 10 }, mods: ui.Mods { shift: true } }
+    a.picked = .Some(3)
+    scene.input_with(mut a, menu_key.clone(), draw, test_action)
+    assert card_of(a) == 3
+    assert hot(a) == Option.Some(Spot { deep: false, row: 0 })
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Key { key: .Up }, draw, test_action)
+    assert hot(a) == Option.Some(Spot { deep: false, row: deeds(a).len() - 1 })
+    let copy = for i in 0..deeds(a).len() { if deeds(a)[i] == .CopyMenu { break i } } else { 0 }
+    for _ in 0..copy + 1 { scene.input_with(mut a, .Key { key: .Down }, draw, test_action) }
+    assert hot(a) == Option.Some(Spot { deep: false, row: copy })
+    scene.input_with(mut a, .Key { key: .Right }, draw, test_action)
+    assert hot(a) == Option.Some(Spot { deep: true, row: 0 })
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Key { key: .Escape }, draw, test_action)
+    assert hot(a) == Option.Some(Spot { deep: false, row: copy })
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Key { key: .Enter }, draw, test_action)
+    scene.input_with(mut a, .Key { key: .Down }, draw, test_action)
+    scene.input_with(mut a, .Key { key: .Enter }, draw, test_action)
+    assert a.menu.is_none() && a.copy_text == Option.Some("node_modules")
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, menu_key.clone(), draw, test_action)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Key { key: .Escape }, draw, test_action)
+    // Escape closes the menu and leaves the selection alone.
+    assert a.menu.is_none() && a.picked == Option.Some(3u32)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, menu_key.clone(), draw, test_action)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Key { key: .Char { ch: 'c' } }, draw, test_action)
+    assert a.menu.is_none() && a.copy_path == Option.Some("/x/app/node_modules")
+}
+
+test "a click on a row runs it and the click does not reach the map" {
+    let a = menu_app()
+    let scene = ui.Scene.open<Msg>(4096, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    right_click(mut a, 4)
+    for _ in 0..30u64 { let _ = a.advance(0.02) }
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let .Some(m) = a.menu.clone() else { assert false; return }
+    let p = a.menu_place(m)
+    let row = for i in 0..m.rows.len() { if m.rows[i].deed == .Reveal { break i } } else { 0 }
+    let (x, y) = (p.main.x + 80.0, p.main.y + MENU_HEAD + row_top(m.rows, row, p.row) + p.row * 0.5)
+    scene.input_with(mut a, .Move { x, y }, draw, test_action)
+    if a.menu is .Some(now) { assert now.hot == Option.Some(Spot { deep: false, row }) }
+    scene.input_with(mut a, .Down { x, y }, draw, test_action)
+    scene.input_with(mut a, .Up { x, y }, draw, test_action)
+    assert a.menu.is_none() && a.picked.is_none() && a.jobs.len() == 1 && a.jobs[0] is .Reveal { .. }
+}
+
+test "a terminal and an editor get odd names as they are" {
+    assert command_line("C:/a b/code.exe", ["C:\\it's & 100%\\ü ^x;y\\"]) == "\"C:/a b/code.exe\" \"C:\\it's & 100%\\ü ^x;y\\\\\""
+    if std.os.target_os() != 2 { return }
+    provide { std.sys.Host, std.os.Libc, Folder, Shell, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("leech")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = win_path(dir.path())
+        let odd = "$root\\it's & 100% %PATH% ^; ünï 日本"
+        std.sys.Fs.make_dir_all(odd)?
+        let script = "[IO.File]::WriteAllText((Join-Path $$PSScriptRoot 'part'), $$args[0] + \"`n\" + (Split-Path -Leaf (Get-Location).ProviderPath) + \"`n\" + $$args.Count)\nMove-Item (Join-Path $$PSScriptRoot 'part') (Join-Path $$PSScriptRoot 'seen')"
+        let text: Vec<u8> = []
+        for i in 0..script.len() { text.push(script.byte(i)) }
+        std.sys.Fs.write("$root\\echo.ps1", text)?
+        let shell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+        assert windows_start(shell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", "$root\\echo.ps1", "$odd\\a b.txt"], odd) == ""
+        for _ in 0..300u64 {
+            if std.sys.Fs.exists("$root\\seen")? { break }
+            let _ = try { std.tasks.sleep(std.time.millis(100))? } catch { std.tasks.Cancelled { .. } => break }
+        }
+        assert std.sys.Fs.read_text("$root\\seen")? == "$odd\\a b.txt\nit's & 100% %PATH% ^; ünï 日本\n1"
+        assert windows_start("$root\\missing.exe", [], "").contains("could not start")
+        assert windows_open("$root\\gone.txt", false).contains("no longer there")
+        assert windows_open(odd, false).contains("changed since the scan")
+        assert open_path("$root\\lost�.txt", false) == LOST && open_editor(Editor { name: "x", path: shell }, "$root\\lost�") == LOST
+    } }
+}
+
+test "the second list follows the pointer down and waits for one that heads for it" {
+    let a = menu_app()
+    right_click(mut a, 1)
+    for _ in 0..30u64 { let _ = a.step_menu(0.02) }
+    let .Some(m) = a.menu.clone() else { assert false; return }
+    let p = a.menu_place(m)
+    let copy = for i in 0..m.rows.len() { if m.rows[i].deed == .CopyMenu { break i } } else { 0 }
+    let x = p.main.x + 90.0
+    let first = p.main.y + MENU_HEAD + row_top(m.rows, copy, p.row) + p.row * 0.5
+    let second = p.main.y + MENU_HEAD + row_top(m.rows, copy + 1, p.row) + p.row * 0.5
+    a.menu_act(.Aim { x, y: first })
+    if a.menu is .Some(now) { assert now.sub == Option.Some(copy) }
+    a.menu_act(.Aim { x: x - 1.0, y: second })
+    if a.menu is .Some(now) { assert now.sub != Option.Some(copy) }
+    a.menu_act(.Aim { x: x - 2.0, y: first })
+    if a.menu is .Some(now) { assert now.sub == Option.Some(copy) }
+    a.menu_act(.Aim { x: x + 60.0, y: second })
+    if a.menu is .Some(now) { assert now.sub == Option.Some(copy) }
+    for _ in 0..20u64 { let _ = a.step_menu(0.02) }
+    if a.menu is .Some(now) { assert now.sub != Option.Some(copy) } else { assert false }
+}

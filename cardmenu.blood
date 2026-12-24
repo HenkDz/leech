@@ -1,0 +1,666 @@
+/// The menu of a card on the map: what it offers for each kind of card, and how it reacts.
+/// Nothing here draws, starts a program or touches the disk.
+namespace leech
+
+/// The thing the menu is about. Node IDs keep their meaning while a scan runs.
+@derive(Copy, Eq) pub struct Card {
+    /// The folder or file, or `REST` for a group of small files in `home`.
+    node: u32
+    home: u32 = NONE
+}
+
+/// What a row does. The rows that end in `Menu` open a second list.
+@derive(Copy, Eq) pub enum Deed {
+    ZoomIn, Outer, Trace, Only, Similar, Open, Reveal, Terminal, Editor(u8), EditorMenu, CopyMenu, CopyPath, CopyName, CopySummary
+    LargestMenu, File(u32), Properties, Window, Select, Recycle, Why
+}
+
+pub struct Row {
+    deed: Deed
+    label: str
+    icon: str
+    /// The key that runs the row while the menu is open, or the size of a file. Digits need Shift
+    /// on some keyboards, so these are letters.
+    hint: str = ""
+    /// Starts a new group.
+    first: bool = false
+}
+
+/// A row by number, in the second list or in the main one.
+@derive(Copy, Eq) struct Spot { deep: bool, row: u64 }
+
+struct CardMenu {
+    card: Card
+    /// Where it was asked for, in window points.
+    x: f32
+    y: f32
+    /// Goes from 0 to 1 while it opens.
+    k: f32 = 0.0
+    rows: Vec<Row> = []
+    /// The second list and the row that it belongs to.
+    subs: Vec<Row> = []
+    sub: Option<u64> = .None
+    sub_k: f32 = 0.0
+    hot: Option<Spot> = .None
+    /// How far the liquid of each row is in, main rows first.
+    glow: Vec<f32> = []
+    sub_glow: Vec<f32> = []
+    /// Where the pointer last touched the liquid, as a fraction of the row, and how rough it is.
+    contact: f32 = 0.5
+    stir: f32 = 0.0
+    /// The pointer on its way to the second list may cross other rows.
+    aim_x: f32 = 0.0
+    aim_y: f32 = 0.0
+    wait: f32 = 0.0
+    /// The largest files inside, and whether other cleanup folders have the same name.
+    files: Vec<u32> = []
+    similar: bool = false
+    bytes: u64 = 0
+}
+
+@derive(Eq) pub enum CardMsg {
+    /// A right click on the map, in map points, and the Menu key.
+    At { x: f32, y: f32 }, Key
+    /// The pointer, in window points.
+    Aim { x: f32, y: f32 }, Press { x: f32, y: f32, right: bool }, Drop { x: f32, y: f32 }
+    Next(bool), End(bool), Into, Back, Enter, Close, Touch(Spot), Run(Deed)
+}
+
+pub const MENU_W: f32 = 312.0
+pub const MENU_HEAD: f32 = 97.0
+pub const MENU_PAD: f32 = 7.0
+pub const MENU_GAP: f32 = 9.0
+priv const MENU_EDGE: f32 = 8.0
+
+/// Where the lists are, in window points.
+@derive(Copy) pub struct MenuPlace { main: ui.Rect, sub: ui.Rect, row: f32 }
+
+// ---- What the card is ----
+
+/// The folder that holds what the card shows: itself, or the one around a file or a group.
+fn App.card_folder(a: App, c: Card) -> u32 { if c.node == REST { c.home } else if a.disk.is_dir(c.node) { c.node } else { a.disk.parent(c.node) } }
+
+/// The node that stands for the card: a group stands for the folder around it.
+fn App.card_node(a: App, c: Card) -> u32 { if c.node == REST { c.home } else { c.node } }
+
+/// The cleanup folder at or around a node.
+fn Disk.holder(d: Disk, node: u32) -> Option<u64> {
+    let at = node
+    loop {
+        if d.item_at(at) is .Some(ix) { return .Some(ix) }
+        if at == 0 { return .None }
+        at = d.parent(at)
+        continue()
+    }
+}
+
+pub fn App.card_name(a: App, c: Card) -> str {
+    if c.node != REST { a.disk.name(c.node) } else if a.matches_only { "Other matches" } else { "Small files" }
+}
+
+pub fn App.card_share(a: App, c: Card, bytes: u64) -> f32 {
+    let around = if c.node == REST { c.home } else { a.disk.parent(c.node) }
+    let whole = a.disk.bytes(around)
+    if whole == 0 { 0.0 } else { std.num.clamp((bytes.to_f64() / whole.to_f64()).to_f32(), 0.0, 1.0) }
+}
+
+/// "34% of app"
+pub fn App.share_text(a: App, c: Card, bytes: u64) -> str {
+    let share = a.card_share(c, bytes)
+    let around = if c.node == REST { c.home } else { a.disk.parent(c.node) }
+    let part = if share < 0.01 { "Under 1%" } else { "${(share * 100.0 + 0.5).to_u64()}%" }
+    "$part of ${a.disk.name(around)}"
+}
+
+pub fn App.card_kind(a: App, c: Card) -> str {
+    if c.node == REST { return "Grouped files" }
+    if a.disk.item_at(c.node) is .Some(ix) { return a.disk.items[ix].kind.label() }
+    if a.disk.is_dir(c.node) {
+        if (a.disk.nodes[c.node.to_u64()].marks & LINKED) != 0 { return "Git worktree" }
+        return if a.disk.holder(c.node) is .Some(ix) { "Inside ${a.disk.items[ix].kind.label()}" } else { "Folder" }
+    }
+    let kind = ending(a.disk.name(c.node))
+    if runs(a.disk.name(c.node)) { "Program or script" } else if kind == "" || kind.len() > 8 { "File" } else { "${std.text.ascii_upper_str(kind)} file" }
+}
+
+/// When it last changed, or "" when that is not known yet.
+pub fn App.card_age(a: App, c: Card) -> str {
+    if c.node == REST { return "" }
+    // The changes below a folder are added up when the scan ends.
+    if a.reading && a.disk.is_dir(c.node) { return "" }
+    let changed = if a.disk.item_at(c.node) is .Some(ix) { a.disk.items[ix].touched } else { a.disk.nodes[c.node.to_u64()].newest }
+    if changed == 0 { "" } else { "changed ${age_text(a.disk.now.saturating_sub(changed).to_u64() / 86400)}" }
+}
+
+/// "1,204 files · 88 folders"
+pub fn App.card_counts(a: App, c: Card) -> str {
+    if c.node == REST || !a.disk.is_dir(c.node) { return "" }
+    let n = a.disk.nodes[c.node.to_u64()]
+    let files = "${count_text(n.files.to_u64())} ${if n.files == 1 { "file" } else { "files" }}"
+    if n.folders == 0 { files } else { "$files · ${count_text(n.folders.to_u64())} ${if n.folders == 1 { "folder" } else { "folders" }}" }
+}
+
+/// The path as other programs on this system write it.
+fn App.full_path(a: App, node: u32) -> str {
+    if a.whole && node == 0 && std.os.target_os() != 2 { return "/" }
+    let path = a.disk.path(node)
+    if std.os.target_os() == 2 { std.text.replace(path, "/", "\\") } else { path }
+}
+
+pub fn App.summary(a: App, c: Card, bytes: u64) -> str {
+    let out = "${a.card_name(c)}: ${size_text(bytes)}, ${a.share_text(c, bytes)}"
+    for part in [a.card_kind(c), std.text.replace(a.card_counts(c), " · ", ", "), a.card_age(c)] { if part != "" { out.push(", $part") } }
+    "$out\n${a.full_path(if c.node == REST { c.home } else { c.node })}"
+}
+
+// ---- What it offers ----
+
+/// Why the card cannot go to the bin, or "" when it can. `Disk.can_trash` decides.
+pub fn App.why_not(a: App, c: Card) -> str {
+    let d: view Disk = a.disk
+    if c.node == REST { return "Small files are grouped and stay in place" }
+    if !d.is_dir(c.node) { return "Single files are for inspection only" }
+    if d.item_at(c.node) is .Some(ix) {
+        let it = d.items[ix]
+        if it.kind == .Tree { return "Worktrees are for inspection only" }
+        if it.kind == .Trash { return "Empty the Trash yourself to free the space" }
+        if a.reading { return "Cleanup is ready after the scan" }
+        if a.busy { return "Wait for the task that is running" }
+        return if d.can_trash(c.node) { "" } else { "Outside the current filters" }
+    }
+    if (d.nodes[c.node.to_u64()].marks & LINKED) != 0 { return "Worktrees are for inspection only" }
+    if a.filters.trees { return "Switch to Cleanup to move folders" }
+    if d.holder(c.node) is .Some(ix) { return "Part of ${d.name(d.items[ix].node)}, which goes as a whole" }
+    if a.reading { return "Cleanup is ready after the scan" }
+    "Not a known cleanup folder"
+}
+
+priv fn App.short(a: App, node: u32) -> str {
+    let name = a.disk.name(node)
+    let n: u64 = 0
+    let out = ""
+    for c in name.chars() { n += 1; if n <= 20 { std.text.push_char(mut out, c) } }
+    if n > 22 { "$out…" } else { name }
+}
+
+/// The folder one step out: the one around the card when the map shows more than that, otherwise
+/// the one around the map.
+priv fn App.outer(a: App, c: Card) -> u32 {
+    if c.node != REST && a.disk.parent(c.node) != a.focus { a.disk.parent(c.node) } else if a.focus != 0 { a.disk.parent(a.focus) } else { NONE }
+}
+
+/// The file that the 3D view would trace for the card.
+priv fn App.card_file(a: App, c: Card, files: Vec<u32>) -> u32 { if c.node == REST { NONE } else if a.disk.is_dir(c.node) { files.get(0) ?? NONE } else { c.node } }
+
+/// Every action that makes sense for the card, in groups: explore, open, inspect, clean up.
+pub fn App.card_rows(a: App, c: Card, files: Vec<u32>, similar: bool) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let os = std.os.target_os()
+    let d: view Disk = a.disk
+    let folder = a.card_folder(c)
+    let group = c.node == REST
+    let dir = !group && d.is_dir(c.node)
+    if (dir || group) && folder != a.focus { out.push(Row { deed: .ZoomIn, label: if group { "Zoom in to ${a.short(folder)}" } else { "Zoom in" }, icon: "magnifyingglass", hint: "Z" }) }
+    let outer = a.outer(c)
+    if outer != NONE { out.push(Row { deed: .Outer, label: if outer == a.disk.parent(a.focus) { "Go up to ${a.short(outer)}" } else { "Zoom to ${a.short(outer)}" }, icon: "arrow.up", hint: "U" }) }
+    if a.flow.enabled && !a.reading && a.card_file(c, files) != NONE { out.push(Row { deed: .Trace, label: if dir { "Trace largest file in 3D" } else { "Trace in 3D" }, icon: "cube", hint: "V" }) }
+    if !group && !a.reading && !a.filters.trees && d.holder(c.node) is .Some(ix) {
+        let k = d.items[ix].kind
+        out.push(Row { deed: .Only, label: if a.filters.categories == k.bit() { "Show all categories" } else { "Show only ${k.label()}" }, icon: "slider.horizontal.3", hint: "F" })
+        if similar && d.items[ix].node == c.node { out.push(Row { deed: .Similar, label: "Find folders named ${a.short(c.node)}", icon: "tray", hint: "S" }) }
+    }
+    let at = out.len()
+    let app = os == 1 && dir && runs(d.name(c.node))
+    if dir && !app || group { out.push(Row { deed: .Open, label: if group { "Open ${a.short(folder)}" } else { "Open folder" }, icon: "folder", hint: "O" }) }
+    else if !app && opens_safely(d.name(c.node)) { out.push(Row { deed: .Open, label: "Open file", icon: "doc", hint: "O" }) }
+    if !group { out.push(Row { deed: .Reveal, label: if os == 2 { "Show in File Explorer" } else if os == 1 { "Show in Finder" } else { "Show parent folder" }, icon: "eye", hint: "E" }) }
+    if a.tools.terminal != "" { out.push(Row { deed: .Terminal, label: "Open terminal here", icon: "terminal", hint: "T" }) }
+    if a.tools.editors.len() == 1 { out.push(Row { deed: .Editor(0), label: "Open in ${a.tools.editors[0].name}", icon: "pencil", hint: "D" }) }
+    else if a.tools.editors.len() > 1 { out.push(Row { deed: .EditorMenu, label: "Open in editor", icon: "pencil" }) }
+    if at < out.len() { out[at].first = true }
+    out.push(Row { deed: .CopyMenu, label: "Copy", icon: "doc.on.doc", first: true })
+    if dir && !files.is_empty() { out.push(Row { deed: .LargestMenu, label: "Largest files inside", icon: "text.alignleft" }) }
+    if a.tools.windows && !group { out.push(Row { deed: .Properties, label: "Properties", icon: "info.circle", hint: "P" }) }
+    if a.tools.windows && dir { out.push(Row { deed: .Window, label: "Rescan in a new window", icon: "arrow.clockwise", hint: "R" }) }
+    let why = a.why_not(c)
+    if why != "" { out.push(Row { deed: .Why, label: why, icon: "lock", first: true }); return out }
+    let chosen = a.bulk.nodes.contains(c.node)
+    out.push(Row { deed: .Select, label: if chosen { "Remove from cleanup selection" } else { "Add to cleanup selection" }, icon: if chosen { "minus" } else { "plus" }, hint: "A", first: true })
+    out.push(Row { deed: .Recycle, label: "Move to ${bin_name()}…", icon: "trash", hint: if os == 1 { "⌫" } else { "Del" } })
+    out
+}
+
+/// The second list of a row.
+pub fn App.card_subs(a: App, deed: Deed, files: Vec<u32>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    match deed {
+        .CopyMenu => {
+            out.push(Row { deed: .CopyPath, label: "Full path", icon: "link", hint: "C" })
+            out.push(Row { deed: .CopyName, label: "Name", icon: "text.alignleft", hint: "N" })
+            out.push(Row { deed: .CopySummary, label: "Size summary", icon: "info.circle", hint: "M" })
+        }
+        .EditorMenu => { for i in 0..a.tools.editors.len() { out.push(Row { deed: .Editor(i.to_u8()), label: a.tools.editors[i].name.clone(), icon: "pencil", hint: if i == 0 { "D" } else { "" } }) } }
+        .LargestMenu => { for f in files { out.push(Row { deed: .File(f), label: a.disk.name(f), icon: "doc", hint: size_text(a.disk.bytes(f)) }) } }
+        _ => {}
+    }
+    out
+}
+
+pub fn Deed.opens_list(d: Deed) -> bool { d == .CopyMenu || d == .EditorMenu || d == .LargestMenu }
+
+// ---- Where it is ----
+
+priv fn list_height(rows: Vec<Row>, row: f32) -> f32 {
+    let h = rows.len().to_f32() * row + 2.0 * MENU_PAD
+    for i in 1..rows.len() { if rows[i].first { h += MENU_GAP } }
+    h
+}
+
+/// Keeps both lists inside the window. A short window gets lower rows.
+pub fn App.menu_place(a: App, m: CardMenu) -> MenuPlace {
+    let gaps = list_height(m.rows, 0.0)
+    let row = std.num.clamp(std.f32.floor((a.h - 2.0 * MENU_EDGE - MENU_HEAD - gaps) / std.num.max(m.rows.len().to_f32(), 1.0)), 20.0, 29.0)
+    let h = MENU_HEAD + list_height(m.rows, row)
+    let x = if m.x + 3.0 + MENU_W > a.w - MENU_EDGE { m.x - 3.0 - MENU_W } else { m.x + 3.0 }
+    let main = ui.Rect.new(std.f32.floor(std.num.max(x, MENU_EDGE)), std.f32.floor(std.num.max(std.num.min(m.y, a.h - MENU_EDGE - h), MENU_EDGE)), MENU_W, h)
+    let sub = ui.Rect.zero()
+    if m.sub is .Some(i) {
+        let files = i < m.rows.len() && m.rows[i].deed == .LargestMenu
+        let w: f32 = if files { 300.0 } else { 220.0 }
+        let sh = list_height(m.subs, row)
+        let left = main.x + main.w - 4.0
+        if left + w > a.w - MENU_EDGE { left = std.num.max(main.x - w + 4.0, MENU_EDGE) }
+        sub = ui.Rect.new(left, std.f32.floor(std.num.max(std.num.min(main.y + MENU_HEAD + row_top(m.rows, i, row) - MENU_PAD, a.h - MENU_EDGE - sh), MENU_EDGE)), w, sh)
+    }
+    MenuPlace { main, sub, row }
+}
+
+/// The top of a row, from the top of its list.
+pub fn row_top(rows: Vec<Row>, i: u64, row: f32) -> f32 {
+    let y = MENU_PAD
+    for k in 0..i + 1 {
+        if k > 0 && rows[k].first { y += MENU_GAP }
+        if k < i { y += row }
+    }
+    y
+}
+
+priv fn inside(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+
+/// The row under a point. A point in the menu but on no row gives `.None`.
+fn App.menu_hit(a: App, m: CardMenu, x: f32, y: f32) -> Option<Spot> {
+    let p = a.menu_place(m)
+    for deep in [true, false] {
+        let r = if deep { p.sub } else { p.main }
+        if deep && m.sub.is_none() || !inside(r, x, y) { continue }
+        let rows: view Vec<Row> = if deep { m.subs } else { m.rows }
+        let top = r.y + (if deep { 0.0 } else { MENU_HEAD })
+        for i in 0..rows.len() {
+            let at = top + row_top(rows, i, p.row)
+            if y >= at && y < at + p.row && rows[i].deed != .Why { return .Some(Spot { deep, row: i }) }
+        }
+        return .None
+    }
+    .None
+}
+
+// ---- Which card it belongs to ----
+
+/// Whether a cell shows the card. A cell can stand for a chain of folders.
+fn Disk.shows(d: Disk, c: Cell, card: Card) -> bool {
+    if card.node == REST { return c.node == REST && c.home == card.home }
+    if c.node == card.node { return true }
+    if c.node == REST || c.top == c.node { return false }
+    let at = c.node
+    while at != c.top { at = d.parent(at); if at == card.node { return true } }
+    false
+}
+
+/// Whether the open menu belongs to the cell.
+pub fn App.owns(a: App, c: Cell) -> bool { if a.menu is .Some(m) { a.disk.shows(c, m.card) } else { false } }
+
+/// Whether the cell glows: the one with the menu, or else the one under the pointer.
+pub fn App.lit(a: App, c: Cell) -> bool { if a.menu.is_some() { a.owns(c) } else { a.hover == Option.Some(c.top) && c.node != REST } }
+
+/// The size of the card on the map now, or 0 when the map no longer shows it.
+priv fn App.card_bytes(a: App, card: Card) -> u64 {
+    let found: Option<Cell> = .None
+    if a.flow.spread > 0.0 {
+        for l in a.flow.layers { for c in l.tiles { if found.is_none() && a.disk.shows(c, card) { found = .Some(c) } } }
+    } else { for c in a.cells { if found.is_none() && a.disk.shows(c, card) { found = .Some(c) } } }
+    let .Some(c) = found else { return 0 }
+    if card.node == REST { c.bytes } else { a.disk.bytes(card.node) }
+}
+
+/// Brings the menu up to date with the map, or closes it when its card is gone.
+fn App.track_menu(mut a: App) {
+    let .Some(m) = a.menu.clone() else { return }
+    m.bytes = a.card_bytes(m.card)
+    if m.bytes == 0 { a.menu = .None; return }
+    m.files = []
+    m.similar = false
+    if m.card.node != REST {
+        if a.disk.is_dir(m.card.node) { m.files = largest_files(a.disk, m.card.node, false, false) }
+        if !a.reading && a.disk.item_at(m.card.node) is .Some(own) {
+            let name = a.disk.name(m.card.node)
+            for i in 0..a.disk.items.len() {
+                let it = a.disk.items[i]
+                if i != own && !it.gone && (it.kind == .Tree) == a.filters.trees && a.disk.name(it.node) == name { m.similar = true; break }
+            }
+        }
+    }
+    let rows = a.card_rows(m.card, m.files, m.similar)
+    // Rows can come and go, so follow the actions and not the numbers.
+    let glow: Vec<f32> = []
+    for r in rows { glow.push(0.0); for i in 0..m.rows.len() { if m.rows[i].deed == r.deed { glow[glow.len() - 1] = m.glow[i] } } }
+    if m.hot is .Some(s) { if !s.deep { m.hot = if same_row(m.rows, s.row, rows) is .Some(row) { .Some(Spot { deep: false, row }) } else { .None } } }
+    if m.sub is .Some(i) {
+        let next = same_row(m.rows, i, rows)
+        m.sub = next
+        let subs = if next is .Some(k) { a.card_subs(rows[k].deed, m.files) } else { [] }
+        if m.hot is .Some(s) { if s.deep { m.hot = if same_row(m.subs, s.row, subs) is .Some(row) { .Some(Spot { deep: true, row }) } else { .None } } }
+        m.sub_glow = Vec.filled<f32>(subs.len(), 0.0)
+        m.subs = move subs
+    }
+    m.rows = move rows
+    m.glow = move glow
+    a.menu = .Some(move m)
+}
+
+priv fn same_row(old: Vec<Row>, i: u64, new: Vec<Row>) -> Option<u64> {
+    if i >= old.len() { return .None }
+    for k in 0..new.len() { if new[k].deed == old[i].deed { return .Some(k) } }
+    .None
+}
+
+// ---- How it reacts ----
+
+fn App.open_menu(mut a: App, card: Card, x: f32, y: f32, keys: bool) {
+    a.armed = false
+    a.hover = .None
+    a.mouse = .None
+    a.menu = .Some(CardMenu { card, x, y, aim_x: x, aim_y: y })
+    a.track_menu()
+    if keys { a.menu_act(.Next(true)) }
+}
+
+/// The front tile under a point of the 3D view.
+fn App.flow_card(a: App, x: f32, y: f32) -> Option<Card> {
+    let i = a.flow.layers.len()
+    while i > 0 {
+        i -= 1
+        let (u, v) = a.plane(i).local(x, y, a.map_rect())
+        let cs: view Vec<Cell> = a.flow.layers[i].tiles
+        if hit(cs, u, v) is .Some(j) {
+            let at = j
+            if !a.flow.detail { while cs[at].depth > 0 { at -= 1 } }
+            return .Some(Card { node: cs[at].node, home: cs[at].home })
+        }
+    }
+    .None
+}
+
+/// The card for the Menu key and a place for the menu: what is selected, else what is under the
+/// pointer, else the largest card.
+priv fn App.key_card(a: App) -> Option<(Card, f32, f32)> {
+    let want = a.picked ?? a.hover ?? NONE
+    let full = a.map_rect()
+    let best: Option<(Card, f32, f32)> = .None
+    let flow = a.flow.spread > 0.0
+    let count = if flow { a.flow.layers.len() } else { 1 }
+    for i in 0..count {
+        let cs: view Vec<Cell> = if flow { a.flow.layers[i].tiles } else { a.cells }
+        for k in 0..cs.len() {
+            let c = cs[k]
+            if c.node == REST || flow && !a.flow.detail && c.depth > 0 { continue }
+            // Something too small for a card of its own is in the innermost card around it.
+            if best.is_some() && (want == NONE || !a.disk.under(want, c.node)) { continue }
+            let (x, y) = if flow { a.plane(i).point(c.rect, full) } else { (c.at.x + std.num.min(c.at.w * 0.5, 60.0), c.at.y + std.num.min(c.at.h * 0.5, 40.0)) }
+            best = .Some((Card { node: c.node, home: c.home }, x + PAD, y + TOP_H))
+        }
+    }
+    best
+}
+
+priv fn step(rows: Vec<Row>, from: Option<u64>, down: bool) -> Option<u64> {
+    let n = rows.len()
+    let at = from ?? (if down { n - 1 } else { 0 })
+    for _ in 0..n {
+        at = if down { (at + 1) % n } else { (at + n - 1) % n }
+        if rows[at].deed != .Why { return .Some(at) }
+    }
+    .None
+}
+
+fn CardMenu.show_sub(mut m: CardMenu, a: App, row: Option<u64>) {
+    if m.sub == row { return }
+    m.sub = row
+    m.sub_k = 0.0
+    m.subs = if row is .Some(i) { a.card_subs(m.rows[i].deed, m.files) } else { [] }
+    m.sub_glow = Vec.filled<f32>(m.subs.len(), 0.0)
+}
+
+/// Whether the menu can do this now. A click can arrive after the rows changed.
+fn App.offers(a: App, m: CardMenu, deed: Deed) -> bool {
+    if deed == .Why { return false }
+    for r in m.rows {
+        if r.deed == deed { return true }
+        if r.deed.opens_list() { for s in a.card_subs(r.deed, m.files) { if s.deed == deed { return true } } }
+    }
+    false
+}
+
+fn App.menu_act(mut a: App, msg: CardMsg) {
+    match msg {
+        .At { x, y } => {
+            a.menu = .None
+            if a.flow.drag.is_some() { return }
+            let card: Option<Card> = .None
+            if a.flow.spread > 0.0 { card = a.flow_card(x, y) }
+            else if a.zoom >= 0.55 && hit(a.cells, x, y) is .Some(i) { card = .Some(Card { node: a.cells[i].node, home: a.cells[i].home }) }
+            if card is .Some(c) { a.open_menu(c, x + PAD, y + TOP_H, false) }
+            return
+        }
+        .Key => {
+            if a.menu.is_some() { a.menu = .None; return }
+            if a.zoom < 0.55 || a.flow.drag.is_some() { return }
+            if a.key_card() is .Some(at) { a.open_menu(at.0, at.1, at.2, true) }
+            return
+        }
+        _ => {}
+    }
+    let .Some(m) = std.mem.replace(mut a.menu, .None) else { return }
+    match msg {
+        .Close => return
+        .Run(deed) => { if a.offers(m, deed) { a.run_deed(m, deed) } else { a.menu = .Some(move m) }; return }
+        .Press { x, y, right } => {
+            let p = a.menu_place(m)
+            if !inside(p.main, x, y) && !(m.sub.is_some() && inside(p.sub, x, y)) {
+                let (w, h) = a.map_size()
+                if right && x >= PAD && y >= TOP_H && x < PAD + w && y < TOP_H + h { a.menu_act(.At { x: x - PAD, y: y - TOP_H }) }
+                return
+            }
+        }
+        .Drop { x, y } => {
+            // A press that was held and dragged onto a row picks it when it is let go.
+            if (x - m.x).abs() + (y - m.y).abs() > 8.0 && a.menu_hit(m, x, y) is .Some(s) {
+                a.menu = .Some(move m)
+                a.menu_act(.Touch(s))
+                return
+            }
+        }
+        .Aim { x, y } => {
+            let from = (m.aim_x, m.aim_y)
+            m.aim_x = x
+            m.aim_y = y
+            let place = a.menu_place(m)
+            if a.menu_hit(m, x, y) is .Some(s) {
+                let r = if s.deep { place.sub } else { place.main }
+                m.contact = std.num.clamp((x - r.x - MENU_PAD) / (r.w - 2.0 * MENU_PAD), 0.0, 1.0)
+                m.stir = std.num.min(1.0, m.stir + ((x - from.0).abs() + (y - from.1).abs()) * 0.02)
+                if s.deep { m.hot = .Some(s); m.wait = 0.0 }
+                else if m.sub is .Some(open) && open != s.row && ((x - from.0) * (if place.sub.x > place.main.x { 1.0 } else { -1.0 }) > (y - from.1).abs() * 0.35 || m.wait > 0.0) {
+                    if m.wait <= 0.0 { m.wait = 0.28 }
+                } else { m.point_at(a, s.row) }
+            } else if m.sub.is_none() { m.hot = .None }
+        }
+        .Next(down) => {
+            let deep = if m.hot is .Some(s) { s.deep } else { false }
+            let from: Option<u64> = if m.hot is .Some(s) { .Some(s.row) } else { .None }
+            let rows: view Vec<Row> = if deep { m.subs } else { m.rows }
+            if step(rows, from, down) is .Some(row) { m.hot = .Some(Spot { deep, row }); if !deep { m.show_sub(a, .None) } }
+        }
+        .End(last) => {
+            let deep = if m.hot is .Some(s) { s.deep } else { false }
+            let rows: view Vec<Row> = if deep { m.subs } else { m.rows }
+            if step(rows, .None, !last) is .Some(row) { m.hot = .Some(Spot { deep, row }); if !deep { m.show_sub(a, .None) } }
+        }
+        .Into => { if m.hot is .Some(s) { if !s.deep && m.rows[s.row].deed.opens_list() { m.show_sub(a, .Some(s.row)); m.hot = .Some(Spot { deep: true, row: 0 }) } } }
+        .Back => {
+            if m.sub is .Some(i) { m.hot = .Some(Spot { deep: false, row: i }); m.show_sub(a, .None) }
+        }
+        .Enter => { if m.hot is .Some(s) { a.menu = .Some(move m); a.menu_act(.Touch(s)); return } }
+        .Touch(s) => {
+            let rows: view Vec<Row> = if s.deep { m.subs } else { m.rows }
+            if s.row < rows.len() {
+                let deed = rows[s.row].deed
+                if deed.opens_list() { m.show_sub(a, .Some(s.row)); m.hot = .Some(Spot { deep: true, row: 0 }) }
+                else if deed != .Why { a.run_deed(m, deed); return }
+            }
+        }
+        _ => {}
+    }
+    a.menu = .Some(move m)
+}
+
+/// Puts the pointer on a row of the main list and opens or closes the second list.
+fn CardMenu.point_at(mut m: CardMenu, a: App, row: u64) {
+    m.wait = 0.0
+    m.hot = .Some(Spot { deep: false, row })
+    let next: Option<u64> = if m.rows[row].deed.opens_list() { .Some(row) } else { .None }
+    m.show_sub(a, next)
+}
+
+/// Moves the menu on by `dt` seconds. False when it is still.
+fn App.step_menu(mut a: App, dt: f32) -> bool {
+    let .Some(m) = std.mem.replace(mut a.menu, .None) else { return false }
+    let moving = m.k < 1.0 || m.sub.is_some() && m.sub_k < 1.0
+    m.k = std.num.min(1.0, m.k + dt / 0.15)
+    m.sub_k = std.num.min(1.0, m.sub_k + dt / 0.11)
+    if m.wait > 0.0 {
+        m.wait -= dt
+        moving = true
+        // The pointer stayed on another row instead of going on to the second list.
+        if m.wait <= 0.0 { if a.menu_hit(m, m.aim_x, m.aim_y) is .Some(s) { if !s.deep { m.point_at(a, s.row) } } }
+    }
+    let ease = 1.0 - std.f32.exp(-dt * 22.0)
+    for i in 0..m.glow.len() {
+        let on = m.hot == Option.Some(Spot { deep: false, row: i }) || m.sub == Option.Some(i)
+        if settle(mut m.glow[i], if on { 1.0 } else { 0.0 }, ease) { moving = true }
+    }
+    for i in 0..m.sub_glow.len() { if settle(mut m.sub_glow[i], if m.hot == Option.Some(Spot { deep: true, row: i }) { 1.0 } else { 0.0 }, ease) { moving = true } }
+    m.stir *= std.f32.exp(-dt * 2.6)
+    if m.stir > 0.01 { moving = true } else { m.stir = 0.0 }
+    a.menu = .Some(move m)
+    moving
+}
+
+priv fn settle(mut v: f32, goal: f32, ease: f32) -> bool {
+    if (goal - v).abs() < 0.004 { v = goal; return false }
+    v += (goal - v) * ease
+    true
+}
+
+/// Moves the map to a folder and leaves the selection, like a click on it.
+priv fn App.menu_go(mut a: App, node: u32) {
+    a.report = []
+    a.bulk = Bulk {}
+    a.picked = .None
+    a.note = ""
+    a.flow.overview = false
+    // Only cleanup folders and what leads to them are left when the map shows matches.
+    if a.matches_only && a.disk.holder(node) is .Some(_) { a.matches_only = false }
+    a.go(node)
+}
+
+/// Unfolds the 3D view, if needed, and shows the way to a file.
+priv fn App.trace_file(mut a: App, file: u32) {
+    a.report = []
+    a.bulk = Bulk {}
+    a.picked = .None
+    a.note = ""
+    a.review = false
+    a.flow.large = a.flow.large && a.disk.bytes(file) >= 1_000_000_000
+    if !a.traceable(file) { a.matches_only = false }
+    a.flow.chosen = file
+    a.flow.pinned = file
+    a.flow.overview = false
+    a.flow.replay = false
+    a.flow.clock = 0.0
+    a.flow.open = true
+    a.lay_out(true)
+}
+
+fn App.run_deed(mut a: App, m: CardMenu, deed: Deed) {
+    let c = m.card
+    let folder = a.card_folder(c)
+    let target = a.card_node(c)
+    a.armed = false
+    match deed {
+        .ZoomIn => a.menu_go(folder)
+        .Outer => { let to = a.outer(c); if to != NONE { a.menu_go(to) } }
+        .Trace => { let f = a.card_file(c, m.files); if f != NONE { a.trace_file(f) } }
+        .File(f) => {
+            if a.flow.open && !a.reading { a.trace_file(f); return }
+            a.menu_go(a.disk.parent(f))
+            a.picked = .Some(f)
+        }
+        .Only => {
+            let .Some(ix) = a.disk.holder(c.node) else { return }
+            let bit = a.disk.items[ix].kind.bit()
+            a.report = []
+            a.filters.categories = if a.filters.categories == bit { 0 } else { bit }
+            a.matches_only = a.filters.active()
+            a.filter_changed()
+        }
+        .Similar => {
+            a.report = []
+            a.filters = Filters { query: a.disk.name(c.node), trees: a.filters.trees }
+            a.matches_only = true
+            a.review = true
+            a.focus = 0
+            a.filter_changed()
+        }
+        .Open => a.jobs.push(.Open { path: a.disk.path(target), dir: a.disk.is_dir(target) })
+        .Reveal => a.jobs.push(.Reveal { path: a.disk.path(target) })
+        .Terminal => a.jobs.push(.Terminal { path: a.disk.path(folder) })
+        .Editor(i) => { if i.to_u64() < a.tools.editors.len() { a.jobs.push(.Edit { editor: i.to_u64(), path: a.disk.path(target) }) } }
+        .Properties => a.jobs.push(.Properties { path: a.disk.path(target) })
+        .Window => a.jobs.push(.Window { path: a.disk.path(folder) })
+        .CopyPath => { a.copy_path = .Some(if a.whole && target == 0 && std.os.target_os() != 2 { "/" } else { a.disk.path(target) }); a.say("Copied the full path") }
+        .CopyName => { a.copy_text = .Some(if c.node == REST { a.disk.name(folder) } else { a.disk.name(c.node) }); a.say("Copied the name") }
+        .CopySummary => { a.copy_text = .Some(a.summary(c, m.bytes)); a.say("Copied the size summary") }
+        .Select => {
+            a.report = []
+            a.picked = .None
+            a.review = true
+            a.toggle_folder(c.node)
+        }
+        // The same review and confirmation as for checked folders. Nothing moves yet.
+        .Recycle => {
+            if a.why_not(c) != "" { return }
+            a.report = []
+            a.picked = .None
+            a.note = ""
+            a.review = true
+            a.bulk = Bulk { nodes: [c.node], review: true }
+        }
+        .EditorMenu | .CopyMenu | .LargestMenu | .Why => {}
+    }
+}
+
+/// Shows a short message below the map.
+fn App.say(mut a: App, text: str) {
+    a.said = text.clone()
+    a.say_left = 4.0
+}

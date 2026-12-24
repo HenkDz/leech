@@ -12,7 +12,7 @@ priv struct Late { at: u64, batch: leech.Batch }
 /// `args` is FROM and TO in seconds, how much faster than real time the scan plays, and how many
 /// frames to move on for each one that is written.
 pub fn run(move app: leech.App, args: [str]) -> u8 needs { ui.WindowHost, leech.Skin, std.sys.Stdio, std.os.Libc, leech.Folder, std.tasks.Tasks } {
-    if args.len < 2 { std.sys.Stdio.eprintln("usage: leech ROOT --render FROM TO [SPEED [EVERY [flow|intro]]]"); return 2 }
+    if args.len < 2 { std.sys.Stdio.eprintln("usage: leech ROOT --render FROM TO [SPEED [EVERY [flow|intro|menu]]]"); return 2 }
     let scan = leech.Scan.new()
     defer (move scan).close()
     let root = app.disk.root.clone()
@@ -87,6 +87,22 @@ priv fn intro(mut a: leech.App, frame: u64) {
     }
 }
 
+/// The menu of the largest cleanup folder: on the map, on its second list, then in 3D.
+priv fn card_menu(mut a: leech.App, frame: u64) {
+    if frame == 40 || frame == 240 {
+        a.picked = if a.results.is_empty() { .None } else { .Some(a.disk.items[a.results[0].to_u64()].node) }
+        a.act(.Menu(.Key))
+    }
+    // Down to the row that opens the copies.
+    if frame >= 60 && frame < 96 && frame % 4 == 0 { a.act(.Menu(.Next(true))) }
+    match frame {
+        100 => a.act(.Menu(.Into))
+        130 => a.act(.Menu(.Close))
+        140 => a.act(.ThreeD(true))
+        _ => {}
+    }
+}
+
 priv fn top_kind(a: leech.App) -> leech.Kind {
     let best = leech.Kind.Node
     for k in leech.KINDS { if a.disk.sums[k.ix()].bytes > a.disk.sums[best.ix()].bytes { best = k } }
@@ -121,6 +137,8 @@ fn render(move app: leech.App, move tape: Vec<Late>, from: f64, to: f64, speed: 
             end = frame
         } else if mode == "intro" {
             intro(mut app, frame - end)
+        } else if mode == "menu" {
+            card_menu(mut app, frame - end)
         } else if mode == "flow" {
             let elapsed = frame - end
             if elapsed == 55 { app.act(.ThreeD(true)) }

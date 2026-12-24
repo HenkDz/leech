@@ -14,3 +14,5 @@ To move to a newer Blood, replace the folders with that revision's, then apply t
 - `ui/win` (`d3d12_win.c`, `shell_win.c`, `ui_win.h`): Direct3D 12 draws custom materials, as Metal does upstream. `blood_win_register_material` compiles an HLSL pixel shader for a slot with the system's `d3dcompiler_47.dll`. It returns false when a shader does not compile, and the slot then draws as a plain quad. Building this file needs Clang 19 or later for `#embed`.
 - `ui/package.blood`: lets the package call `blood_win_*` symbols.
 - `ui/win` (`shell_win.c`, `uia_win.c`): `shcore.dll` and `uiautomationcore.dll` load only from System32, not from the folder that holds the app.
+- `ui/win`, `ui/linux`, `ui/mac` (`shell_win.c`, `x11_linux.c`, `wayland_linux.c`, `shell_mac.m`) and `ui_host_abi.h`: right button presses and releases reach `View.on_input`. The library already routed them, but the shells dropped them. On Windows and Linux the Menu key arrives as Shift+F10.
+- `ui/win/shell_win.c`: the `cube` symbol has a Windows icon.
