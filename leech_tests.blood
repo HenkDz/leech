@@ -931,6 +931,11 @@ priv fn power(script: str) -> str needs { std.sys.Process } {
     run_tool("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "$$ErrorActionPreference = 'Stop'; $script"])
 }
 
+/// Gives a file a large length without the space for it.
+priv fn make_sparse(path: str, size: str) -> str needs { std.sys.Process } {
+    power("Add-Type -Namespace L -Name N -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern bool DeviceIoControl(IntPtr h, uint c, IntPtr i, int n, IntPtr o, int m, out int r, IntPtr v);'.Replace([string][char]92, ''); $$f = [IO.File]::Open('${win_path(path)}', 'Open'); $$r = 0; if (-not [L.N]::DeviceIoControl($$f.SafeFileHandle.DangerousGetHandle(), 0x900C4, [IntPtr]::Zero, 0, [IntPtr]::Zero, 0, [ref]$$r, [IntPtr]::Zero)) { throw 'not sparse' }; $$f.SetLength($size); $$f.Close()")
+}
+
 /// Puts a folder back from the Recycle Bin, as Restore does in File Explorer.
 priv fn restore(path: str) -> str needs { std.sys.Process } {
     let at = win_path(path)
@@ -952,7 +957,7 @@ test "the Recycle Bin takes a folder that can be restored and refuses what it wo
         assert windows_recycle("$root/missing") != ""
         // A sparse file that claims more than any bin holds takes almost no real space.
         put("$root/huge/file")?
-        let made = power("Add-Type -Namespace L -Name N -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern bool DeviceIoControl(IntPtr h, uint c, IntPtr i, int n, IntPtr o, int m, out int r, IntPtr v);'.Replace([string][char]92, ''); $$f = [IO.File]::Open('${win_path(root)}\\huge\\file', 'Open'); $$r = 0; if (-not [L.N]::DeviceIoControl($$f.SafeFileHandle.DangerousGetHandle(), 0x900C4, [IntPtr]::Zero, 0, [IntPtr]::Zero, 0, [ref]$$r, [IntPtr]::Zero)) { throw 'not sparse' }; $$f.SetLength(8TB); $$f.Close()")
+        let made = make_sparse("$root/huge/file", "8TB")
         assert made == ""
         let problem = windows_recycle("$root/huge")
         assert problem.contains("permanently")
@@ -973,4 +978,46 @@ test "folder shortcuts target the current map folder without an inspector" {
     assert a.copy_path == Option.Some("/x")
     scene.input_with(mut a, .Key { key: .Char { ch: 'o' }, mods: ui.Mods { cmd: true } }, draw, test_action)
     assert a.jobs.len() == 1 && a.jobs[0] is .OpenFolder { path: "/x" }
+}
+
+test "a file ID counts once, whatever its volume calls it" {
+    if std.os.target_os() != 2 { return }
+    let s = Scan.new()
+    defer (move s).close()
+    assert s.first_name((0, 0)) && s.first_name((0, 0)) // no file IDs, so no hard links
+    for id in [(0u64, 5u64), (0, 6), (0, 5 + 32768), (0, 5 + 64 * 32768), (7, 5)] { assert s.first_name(id) && !s.first_name(id) }
+    // The top bits of an NTFS ID only count reuse of the record.
+    assert !s.first_name((0, 5 | (3 << 48)))
+}
+
+priv fn folder_size(d: Disk, path: str) -> u64 {
+    for i in 1..d.nodes.len() { if d.is_dir(i.to_u32()) && d.path(i.to_u32()) == path { return d.bytes(i.to_u32()) } }
+    0
+}
+
+test "Windows sizes count what a file takes on the disk" {
+    if std.os.target_os() != 2 { return }
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        for p in ["plain/one", "sparse/one", "ntfs/one", "exe/one", "away/target/one", "home/target/one"] { put("$root/$p")? }
+        for p in ["away", "home"] { std.sys.Fs.write("$root/$p/Cargo.toml", [10])? }
+        assert make_sparse("$root/sparse/one", "3TB") == ""
+        let compact = "C:\\Windows\\System32\\compact.exe"
+        assert run_tool(compact, ["/c", win_path("$root/ntfs/one")]) == ""
+        assert run_tool(compact, ["/c", "/exe:lzx", win_path("$root/exe/one")]) == ""
+        // The same file under two names in two folders.
+        assert hard_link("$root/plain/one", "$root/ntfs/two") == ""
+        assert run_tool("C:\\Windows\\System32\\attrib.exe", ["+O", win_path("$root/away/target/one")]) == ""
+        let d = read_disk(root)
+        assert folder_size(d, "$root/sparse") >= FILE && folder_size(d, "$root/sparse") < 2 * FILE
+        assert folder_size(d, "$root/exe") > 0 && folder_size(d, "$root/exe") < FILE / 4
+        let (plain, ntfs) = (folder_size(d, "$root/plain"), folder_size(d, "$root/ntfs"))
+        assert plain + ntfs >= FILE && plain + ntfs < FILE + FILE / 2
+        // An offline file is not read, not counted and keeps its cache out of cleanup.
+        assert folder_size(d, "$root/away/target") == 0 && folder_size(d, "$root/home/target") >= FILE
+        assert d.items.len() == 1 && d.path(d.items[0].node) == "$root/home/target"
+        assert d.denied == 0
+    }
 }

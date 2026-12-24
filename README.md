@@ -38,7 +38,7 @@ Use Windows 10 or 11 on x64 with AVX2. Extract the Windows zip from [Releases](h
 .\Leech.exe "D:\Projects"
 ```
 
-The Windows preview includes the live flat map, search, filters, worktree inspection and **Show in File Explorer**. It skips reparse points and offline placeholders. The sizes are logical file lengths, so sparse files and hard links can inflate totals. The 3D view requires macOS.
+The Windows preview includes the live flat map, search, filters, worktree inspection and **Show in File Explorer**. It skips reparse points and offline placeholders. Sizes are the space files take on the disk, so sparse and compressed files count for what they use, and a file with several hard links counts once. The 3D view requires macOS.
 
 Cleanup works as on macOS: check folders, review their paths and combined size, then confirm. Leech moves them to the Recycle Bin and shows a result for each folder. It never deletes permanently: when a folder is too large for the bin, or the drive has none, Leech leaves it in place and says so. It checks every path again right before the move and refuses links, drive roots, system folders and folders that changed since the scan.
 
