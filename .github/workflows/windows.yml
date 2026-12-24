@@ -4,6 +4,7 @@ on:
   push:
     paths: &windows_paths
       - '*.blood'
+      - package.blood
       - package.lock
       - tools/windows.ps1
       - .github/workflows/windows.yml
@@ -13,48 +14,45 @@ on:
 permissions:
   contents: read
 
-jobs:
-  compile:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - name: Compile Leech with Blood for Windows
-        run: |
-          set -eu
-          compiler="$RUNNER_TEMP/blood"
-          mkdir "$compiler"
-          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-linux-x86_64.tar.gz -o "$compiler/dist.tgz"
-          echo "84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7  $compiler/dist.tgz" | sha256sum -c -
-          tar xzf "$compiler/dist.tgz" -C "$compiler"
-          export BLOOD_STD_STORE="$compiler/std-store"
-          "$compiler/blood" pkg fetch
-          git diff --exit-code -- package.lock
-          "$compiler/blood" build leech.main --release --emit-ir --target x86_64-pc-windows-msvc -o ir-win
-          cp "$compiler"/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} ir-win/
-      - uses: actions/upload-artifact@v7.0.2
-        with:
-          name: windows-ir
-          path: ir-win/
-          retention-days: 1
+env:
+  BLOOD_VERSION: '0.0.22'
+  BLOOD_SHA256: '52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff'
 
+jobs:
   windows:
-    needs: compile
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8.0.2
-        with:
-          name: windows-ir
-          path: ir-win
-      - name: Link and test Leech on Windows x64
+      - name: Install Blood
         shell: pwsh
-        run: ./tools/windows.ps1
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP blood
+          $zip = Join-Path $env:RUNNER_TEMP blood.zip
+          curl.exe -fsSL --retry 3 -o $zip "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Blood download failed' }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:BLOOD_SHA256) { throw 'Blood checksum mismatch' }
+          Expand-Archive $zip $dir
+          "$dir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          # Blood links with Clang and lld-link. The runner image ships LLVM.
+          "$env:ProgramFiles\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Check the lock, the code and the tests
+        shell: pwsh
+        run: |
+          clang --version
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { throw 'blood pkg fetch failed' }
+          git diff --exit-code -- package.lock
+          if ($LASTEXITCODE -ne 0) { throw 'package.lock is out of date' }
+          blood check
+          if ($LASTEXITCODE -ne 0) { throw 'blood check failed' }
+          blood test
+          if ($LASTEXITCODE -ne 0) { throw 'blood test failed' }
+      - name: Build and smoke-test Leech on Windows x64
+        shell: pwsh
+        run: ./tools/windows.ps1 -Work "$env:RUNNER_TEMP/leech-test"
       - uses: actions/upload-artifact@v7.0.2
         if: github.event_name != 'pull_request'
         with:
@@ -65,5 +63,5 @@ jobs:
         if: github.event_name != 'pull_request'
         with:
           name: windows-test-frame
-          path: ir-win/frame.bgra
+          path: ${{ runner.temp }}/leech-test/frame.bgra
           retention-days: 1
