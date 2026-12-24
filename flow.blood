@@ -24,6 +24,8 @@ pub struct Flow {
     /// An explicit breadcrumb choice must survive a refresh without tracing the largest file.
     overview: bool = false
     pinned: u32 = NONE
+    /// A file the user asked to trace, which need not be one of the largest.
+    chosen: u32 = NONE
     files: Vec<u32> = []
     layers: Vec<Layer> = []
 }
@@ -82,10 +84,23 @@ fn App.restack(mut a: App) {
     }
 }
 
+/// Whether the 3D view can show the way to this file with the current filters.
+fn App.traceable(a: App, file: u32) -> bool {
+    if file == NONE || !a.disk.alive(file) || !a.disk.under(file, a.focus) { return false }
+    if a.flow.large && a.disk.bytes(file) < 1_000_000_000 { return false }
+    if !a.matches_only { return true }
+    for item in a.disk.items { if item.matched && a.disk.under(file, item.node) { return true } }
+    false
+}
+
 fn App.refresh_flow(mut a: App) {
     if !a.flow.open && a.flow.spread <= 0.0 { return }
     if !a.reading {
         a.flow.files = largest_files(a.disk, a.focus, a.matches_only, a.flow.large)
+        let extra = a.flow.chosen
+        if a.traceable(extra) && !a.flow.files.contains(extra) {
+            if a.flow.files.len() == 5 { a.flow.files[4] = extra } else { a.flow.files.push(extra) }
+        }
         if !a.flow.overview && !a.flow.files.contains(a.flow.pinned) { a.flow.pinned = a.flow.files.get(0) ?? NONE }
     }
     a.restack()

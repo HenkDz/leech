@@ -14,6 +14,8 @@ pub const MODES: u64 = 3
     /// The folder or file, and the outermost folder it stands for when each holds only the next.
     node: u32
     top: u32
+    /// The folder whose contents the cell is part of. It tells the groups of small files apart.
+    home: u32 = NONE
     /// Where the cell belongs, and where it is on its way there.
     rect: ui.Rect
     at: ui.Rect
@@ -149,7 +151,7 @@ priv fn fill(d: Disk, node: u32, area: ui.Rect, depth: u8, up: u32, matches: boo
         let x = crisp(rects[i].x + gap * 0.5)
         let y = crisp(rects[i].y + gap * 0.5)
         let r = ui.Rect.new(x, y, std.num.max(crisp(rects[i].x + rects[i].w - gap * 0.5) - x, 1.0), std.num.max(crisp(rects[i].y + rects[i].h - gap * 0.5) - y, 1.0))
-        let c = Cell { node: ps[i].node, top: ps[i].node, bytes: ps[i].bytes, rect: r, at: r, depth, up }
+        let c = Cell { node: ps[i].node, top: ps[i].node, home: node, bytes: ps[i].bytes, rect: r, at: r, depth, up }
         let expand = if detail { c.node != REST && d.is_dir(c.node) && depth < 8 && r.w > 14.0 && r.h > 14.0 } else { d.opens(c.node) && r.w > 26.0 && r.h > 26.0 }
         if !expand { out.push(c); continue }
         c.head = r.w > 66.0 && r.h > 48.0
