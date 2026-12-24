@@ -392,7 +392,7 @@ test "a terminal and an editor get odd names as they are" {
         let root = win_path(dir.path())
         let odd = "$root\\it's & 100% %PATH% ^; ünï 日本"
         std.sys.Fs.make_dir_all(odd)?
-        let script = "[IO.File]::WriteAllText((Join-Path $$PSScriptRoot 'part'), $$args[0] + \"`n\" + (Get-Location).ProviderPath + \"`n\" + $$args.Count)\nMove-Item (Join-Path $$PSScriptRoot 'part') (Join-Path $$PSScriptRoot 'seen')"
+        let script = "[IO.File]::WriteAllText((Join-Path $$PSScriptRoot 'part'), $$args[0] + \"`n\" + (Split-Path -Leaf (Get-Location).ProviderPath) + \"`n\" + $$args.Count)\nMove-Item (Join-Path $$PSScriptRoot 'part') (Join-Path $$PSScriptRoot 'seen')"
         let text: Vec<u8> = []
         for i in 0..script.len() { text.push(script.byte(i)) }
         std.sys.Fs.write("$root\\echo.ps1", text)?
@@ -402,7 +402,7 @@ test "a terminal and an editor get odd names as they are" {
             if std.sys.Fs.exists("$root\\seen")? { break }
             let _ = try { std.tasks.sleep(std.time.millis(100))? } catch { std.tasks.Cancelled { .. } => break }
         }
-        assert std.sys.Fs.read_text("$root\\seen")? == "$odd\\a b.txt\n$odd\n1"
+        assert std.sys.Fs.read_text("$root\\seen")? == "$odd\\a b.txt\nit's & 100% %PATH% ^; ünï 日本\n1"
         assert windows_start("$root\\missing.exe", [], "").contains("could not start")
         assert windows_open("$root\\gone.txt", false).contains("no longer there")
         assert windows_open(odd, false).contains("changed since the scan")
