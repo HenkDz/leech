@@ -10,4 +10,4 @@ To move to a newer Blood, replace the folders with that revision's, then apply t
 
 ## Changes
 
-None.
+- `package.blood` files: the batches for the tests that were left out are gone, and so is `ui`'s test dependency on `verify`.

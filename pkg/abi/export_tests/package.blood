@@ -10,6 +10,5 @@ Package {
     ]
     ffi: Ffi { symbols: ["abi_live_export_step"] }
     batches: [
-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/abi/export_tests/*_tests.blood"] }
     ]
 }

@@ -13,7 +13,6 @@ Package {
         Dep { name: "ui.render_plan" },
         Dep { name: "ui.tokens" },
     ]
-    test_deps: [Dep { name: "verify" }]
     ffi: .Some { value: Ffi {
         symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*"]
         // Common C sources would root desktop callbacks even in a zero-import WebAssembly build.
@@ -55,6 +54,5 @@ Package {
     } }
     batches: [
         Batch { name: "ui", include: ["pkg/ui/*.blood"], exclude: ["pkg/ui/*_tests.blood"] }
-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/*_tests.blood"] }
     ]
 }

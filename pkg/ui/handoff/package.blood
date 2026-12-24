@@ -4,6 +4,5 @@ Package {
     caps: []
     batches: [
         Batch { name: "ui.handoff", include: ["pkg/ui/handoff/*.blood"], exclude: ["pkg/ui/handoff/*_tests.blood"] }
-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/handoff/*_tests.blood"] }
     ]
 }
