@@ -38,7 +38,9 @@ Use Windows 10 or 11 on x64 with AVX2. Extract the Windows zip from [Releases](h
 .\Leech.exe "D:\Projects"
 ```
 
-The Windows preview includes the live flat map, search, filters, worktree inspection and **Show in File Explorer**. It skips reparse points and offline placeholders. The sizes are logical file lengths, so sparse files and hard links can inflate totals. Review files in Explorer. Leech does not delete files on Windows. The 3D view requires macOS.
+The Windows preview includes the live flat map, search, filters, worktree inspection and **Show in File Explorer**. It skips reparse points and offline placeholders. The sizes are logical file lengths, so sparse files and hard links can inflate totals. The 3D view requires macOS.
+
+Cleanup works as on macOS: check folders, review their paths and combined size, then confirm. Leech moves them to the Recycle Bin and shows a result for each folder. It never deletes permanently: when a folder is too large for the bin, or the drive has none, Leech leaves it in place and says so. It checks every path again right before the move and refuses links, drive roots, system folders and folders that changed since the scan.
 
 ## Explore your disk
 
@@ -53,7 +55,7 @@ Leech draws the disk as it scans. Larger tiles use more space. Red shows folders
 - In **Cleanup**, check multiple folders across pages. In 3D, open **Review folders** first. Select **Review** to see the paths and combined size. Use **Back** to edit the selection.
 - Click **This Mac** to clear the file trace and return to the root. Drag the 3D map to turn it.
 
-**Check each path before you move it.** Leech uses file and folder names to identify cleanup candidates. A match can still contain files you need. The confirmation moves the selected folders to the macOS Trash. Each move can succeed or fail independently. Leech never empties the Trash. The size estimate can differ from the space you recover.
+**Check each path before you move it.** Leech uses file and folder names to identify cleanup candidates. A match can still contain files you need. The confirmation moves the selected folders to the Trash, or to the Recycle Bin on Windows. Each move can succeed or fail independently. Leech never empties either one. The size estimate can differ from the space you recover.
 
 ## Git worktrees
 

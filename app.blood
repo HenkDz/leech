@@ -18,7 +18,7 @@ pub enum Job { Scan, Check { node: u32, path: str, online: bool }, Trash { node:
 pub enum Done { Checked { node: u32, review: Review }, Trashed { node: u32, problem: str } }
 
 @derive(Eq) pub enum Msg {
-    ToggleFolder(u32), ClearBulk, ReviewBulk, MoveBulk, FileLocation, ReviewList, ThreeD(bool), Replay, Pause, Detail, Large, Trace(u32), Release { x: f32, y: f32 },
+    ToggleFolder(u32), ClearBulk, ReviewBulk, MoveBulk, CloseReport, FileLocation, ReviewList, ThreeD(bool), Replay, Pause, Detail, Large, Trace(u32), Release { x: f32, y: f32 },
     Trees(bool), CheckTree(bool), Search(str), Size(u64), StirCategory { kind: Kind, x: f32 }, Category(Kind), ResetFilters, Layout(bool), Sort, Page(bool), Locate,
     Hover { x: f32, y: f32 }, Leave, Press { x: f32, y: f32 }, Go(u32), Up, Age(u64), Pick(u32), Drain, Reveal, OpenFolder, CopyPath, Rescan }
 
@@ -69,6 +69,8 @@ pub struct App {
     /// The next press of the button moves the picked folder to the Trash.
     armed: bool = false
     bulk: Bulk = Bulk {}
+    /// The result of the last bulk cleanup, one line per folder, until the user closes it.
+    report: Vec<Outcome> = []
     busy: bool = false
     note: str = ""
     /// The large number, on its way to the true one.
@@ -174,7 +176,7 @@ pub fn App.take(mut a: App, move done: Done) {
             if problem != "" { a.note = move problem; return }
             let bytes = a.disk.bytes(node)
             a.disk.remove(node)
-            a.note = "${size_text(bytes)} is in the Trash. Empty it to free the space."
+            a.note = "${size_text(bytes)} is in the ${bin_name()}. Empty it to free the space."
             a.after_trash(bytes)
         }
     }
@@ -272,6 +274,13 @@ fn App.filter_changed(mut a: App) {
 
 pub fn App.act(mut a: App, msg: Msg) {
     if a.bulk.pending > 0 { return }
+    if !a.report.is_empty() {
+        match msg {
+            .CloseReport | .Up => { a.report = []; return }
+            .Hover { .. } | .Leave | .StirCategory { .. } | .Pause | .Detail => {}
+            _ => return
+        }
+    }
     if !a.bulk.nodes.is_empty() {
         match msg {
             .Up => {
@@ -288,6 +297,7 @@ pub fn App.act(mut a: App, msg: Msg) {
         .ClearBulk => { a.bulk = Bulk {} }
         .ReviewBulk => { if !a.bulk.nodes.is_empty() { a.bulk.review = true } }
         .MoveBulk => a.move_folders()
+        .CloseReport => { a.report = [] }
         .FileLocation => { if a.flow.pinned != NONE { a.picked = .Some(a.flow.pinned); a.armed = false; a.note = "" } }
         .ReviewList => { a.review = !a.review }
         .ThreeD(on) => {

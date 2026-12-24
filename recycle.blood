@@ -1,0 +1,317 @@
+/// Moves a folder to the Windows Recycle Bin and never deletes it for good. The shell's file
+/// operation does the move, as File Explorer does, so the folder can be restored from the bin.
+/// A progress sink refuses every delete that the shell would not send to the bin, for example
+/// one that is too large for it or on a drive that has none.
+namespace leech
+
+shareable extern service Shell {
+    @target(os: "windows") fn co_init(reserved: u64, flags: u32) -> i32 = "CoInitializeEx"
+    @target(os: "windows") fn co_uninit() = "CoUninitialize"
+    @target(os: "windows") fn co_create(@ptr clsid: [u8], outer: u64, context: u32, @ptr iid: [u8], mut out: u64) -> i32 = "CoCreateInstance"
+    @target(os: "windows") fn alloc(size: u64) -> u64 = "CoTaskMemAlloc"
+    @target(os: "windows") fn free(p: u64) = "CoTaskMemFree"
+    @target(os: "windows") fn item_from_path(@ptr path: [u16], bind: u64, @ptr iid: [u8], mut out: u64) -> i32 = "SHCreateItemFromParsingName"
+    @target(os: "windows") @c_symbol("leech_sink_query") fn sym_query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @target(os: "windows") @c_symbol("leech_sink_add_ref") fn sym_add_ref() -> std.ffi.CFn<fn(u64) -> u32>
+    @target(os: "windows") @c_symbol("leech_sink_release") fn sym_release() -> std.ffi.CFn<fn(u64) -> u32>
+    @target(os: "windows") @c_symbol("leech_sink_ok") fn sym_ok() -> std.ffi.CFn<fn(u64) -> i32>
+    @target(os: "windows") @c_symbol("leech_sink_pre_delete") fn sym_pre_delete() -> std.ffi.CFn<fn(u64, u32, u64) -> i32>
+    @target(os: "windows") @c_symbol("leech_sink_post_delete") fn sym_post_delete() -> std.ffi.CFn<fn(u64, u32, u64, i32, u64) -> i32>
+}
+
+/// COM methods, called through their vtable. Provided where they are called.
+priv shareable extern service Com {
+    @target(os: "windows") @indirect fn call0(fp: u64, this: u64) -> i32
+    @target(os: "windows") @indirect fn call1(fp: u64, this: u64, a: u64) -> i32
+    @target(os: "windows") @indirect fn call2(fp: u64, this: u64, a: u64, b: u64) -> i32
+    @target(os: "windows") @indirect fn call_out(fp: u64, this: u64, a: u64, mut out: u64) -> i32
+    @target(os: "windows") @indirect fn call_flag(fp: u64, this: u64, mut out: u32) -> i32
+}
+
+/// `BY_HANDLE_FILE_INFORMATION`, with each `FILETIME` as two words.
+@repr(C) @derive(Copy) priv struct WinFileInfo {
+    attrs: u32 = 0
+    created_lo: u32 = 0
+    created_hi: u32 = 0
+    access_lo: u32 = 0
+    access_hi: u32 = 0
+    write_lo: u32 = 0
+    write_hi: u32 = 0
+    volume: u32 = 0
+    size_hi: u32 = 0
+    size_lo: u32 = 0
+    links: u32 = 0
+    index_hi: u32 = 0
+    index_lo: u32 = 0
+}
+
+/// The volume, file ID and last change of an open file or folder.
+priv fn win_identity(info: WinFileInfo) -> FolderId {
+    let ticks = (info.write_hi.to_u64() << 32) | info.write_lo.to_u64()
+    FolderId {
+        device: info.volume.to_u64(), ino: (info.index_hi.to_u64() << 32) | info.index_lo.to_u64()
+        seconds: win_time(info.write_hi, info.write_lo), nanos: (ticks % 10_000_000).to_u32() * 100
+    }
+}
+
+/// Opens `path` itself, not what a link points to, and reads its identity and attributes.
+fn win_stat(path: str) -> Option<(FolderId, u32)> needs { Folder } {
+    if std.os.target_os() != 2 { return .None }
+    let wide = win_wide(path)
+    // READ_ATTRIBUTES, share all, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+    let h = Folder.open_dir(wide.view_of(), 0x80, 7, 0, 3, 0x0220_0000, 0)
+    if h == 0xFFFF_FFFF_FFFF_FFFF { return .None }
+    defer { let _ = Folder.close_dir(h) }
+    let info = WinFileInfo {}
+    if Folder.handle_info(h, mut info) == 0 { return .None }
+    .Some((win_identity(info), info.attrs))
+}
+
+/// Folders that belong to Windows or to installed programs. Cleanup never moves anything in them.
+fn windows_protected(path: str, system: Vec<str>) -> bool {
+    let lower = std.text.ascii_lower_str(std.text.replace(path, "\\", "/"))
+    // A drive root, such as C: or C:/.
+    if lower.len() <= 3 { return true }
+    for part in lower.split("/") { if part == "$$recycle.bin" || part == "system volume information" { return true } }
+    for root in system {
+        let full = std.text.ascii_lower_str(std.text.replace(root, "\\", "/"))
+        let r = if full.ends_with("/") { full[0..full.len() - 1].clone() } else { full.clone() }
+        if r == "" { continue }
+        if lower == r || lower.starts_with("$r/") { return true }
+    }
+    false
+}
+
+/// Folders cleanup must never move, read once on the window's thread: the worker cannot read
+/// the environment.
+pub struct Protected { home: str = "", system: Vec<str> = [], home_id: FolderId = FolderId {}, system_ids: Vec<FolderId> = [] }
+
+priv fn same_file(a: FolderId, b: FolderId) -> bool { a.ino != 0 && a.device == b.device && a.ino == b.ino }
+
+/// Windows, the program folders and the user's profile.
+fn protected_now() -> Protected needs { std.sys.Env, Folder } {
+    let system: Vec<str> = []
+    let system_ids: Vec<FolderId> = []
+    for name in ["SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"] {
+        if std.sys.Env.var(name) is .Some(v) {
+            if win_stat(v) is .Some((id, _)) { system_ids.push(id) }
+            system.push(v)
+        }
+    }
+    let home = std.text.replace(std.sys.Env.var("USERPROFILE") ?? "", "\\", "/")
+    let home_id = if win_stat(home) is .Some((id, _)) { id } else { FolderId {} }
+    Protected { home, system, home_id, system_ids }
+}
+
+/// What is wrong with moving `path` now, or "" when it is still the folder that was scanned.
+/// Each part of the path is checked again so a link put in place after the scan is refused.
+fn windows_recheck(path: str, identity: FolderId, keep: Protected) -> str needs { Folder } {
+    let p = std.text.replace(path, "\\", "/")
+    if p.contains("�") || p.len() < 4 || p.byte(1) != ':' || p.byte(2) != '/' { return "Leech cannot move this path safely." }
+    if windows_protected(p, keep.system) { return "Leech does not move system folders or drive roots." }
+    let lower = std.text.ascii_lower_str(p)
+    let home = std.text.ascii_lower_str(keep.home)
+    if home == lower || home.starts_with("$lower/") { return "Leech does not move a user profile." }
+    for s in keep.system {
+        if std.text.ascii_lower_str(std.text.replace(s, "\\", "/")).starts_with("$lower/") { return "Leech does not move system folders or drive roots." }
+    }
+    let parts = p.split("/")
+    let at = "${parts[0]}/"
+    for i in 0..parts.len() {
+        if i > 0 {
+            if parts[i] == "" { continue }
+            at = if at.ends_with("/") { "$at${parts[i]}" } else { "$at/${parts[i]}" }
+        }
+        let .Some((id, attrs)) = win_stat(at) else { return "Folder changed or inaccessible. Rescan before cleanup." }
+        // A short name or a substituted drive spells a protected folder differently, so compare IDs too.
+        for s in keep.system_ids { if same_file(id, s) { return "Leech does not move system folders or drive roots." } }
+        if (attrs & 0x400) != 0 { return "A link now leads to this folder. Rescan before cleanup." }
+    }
+    let .Some((now, attrs)) = win_stat(p) else { return "Folder changed or inaccessible. Rescan before cleanup." }
+    if same_file(now, keep.home_id) { return "Leech does not move a user profile." }
+    if (attrs & 16) == 0 || win_skip(attrs) { return "This is no longer an ordinary folder. Rescan before cleanup." }
+    if identity.ino == 0 || now.device != identity.device || now.ino != identity.ino || now.seconds != identity.seconds || now.nanos != identity.nanos {
+        return "Folder changed or inaccessible. Rescan before cleanup."
+    }
+    ""
+}
+
+// GUIDs in memory order: the first three groups little-endian, then eight bytes as written.
+priv fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..4u64 { out.push(((a >> (8 * i).to_u32()) & 0xFF).to_u8()) }
+    for i in 0..2u64 { out.push(((b >> (8 * i).to_u16()) & 0xFF).to_u8()) }
+    for i in 0..2u64 { out.push(((c >> (8 * i).to_u16()) & 0xFF).to_u8()) }
+    for x in d { out.push(x) }
+    out
+}
+
+priv fn guid_words(g: Vec<u8>) -> (u64, u64) { (std.bytes.load_u64_le(g.view_of(), 0), std.bytes.load_u64_le(g.view_of(), 8)) }
+
+priv fn clsid_file_operation() -> Vec<u8> { guid(0x3ad05575, 0x8857, 0x4850, [0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09]) }
+priv fn iid_file_operation() -> Vec<u8> { guid(0x947aab5f, 0x0a5c, 0x4c13, [0xb4, 0xd6, 0x4b, 0xf7, 0x83, 0x6f, 0xc9, 0xf8]) }
+priv fn iid_shell_item() -> Vec<u8> { guid(0x43826d1e, 0xe718, 0x42ee, [0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe]) }
+priv fn iid_unknown() -> Vec<u8> { guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]) }
+priv fn iid_progress_sink() -> Vec<u8> { guid(0x04b0f1a7, 0x9490, 0x44bc, [0x96, 0xe1, 0x42, 0x96, 0xa3, 0x12, 0x52, 0xe2]) }
+
+// The sink object: a vtable pointer, a reference count and what the shell reported.
+priv const SINK_REFS: u64 = 8
+priv const SINK_VETOED: u64 = 16
+priv const SINK_POSTED: u64 = 24
+priv const SINK_RESULT: u64 = 32
+priv const SINK_RECYCLED: u64 = 40
+priv const SINK_IID: u64 = 48
+priv const SINK_VTABLE: u64 = 96
+priv const SINK_SIZE: u64 = SINK_VTABLE + 19 * 8
+
+/// `TSF_DELETE_RECYCLE_IF_POSSIBLE` in `PreDeleteItem`: the shell will recycle this item.
+pub const RECYCLES: u32 = 0x80
+
+/// Whether a delete with these `PreDeleteItem` flags may go ahead.
+pub fn recycle_allowed(flags: u32) -> bool { (flags & RECYCLES) != 0 }
+
+priv fn poke(at: u64, value: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(value) }
+priv fn peek(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+
+@c_fn("leech_sink_query")
+pub fn sink_query(this: u64, riid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        if out == 0 { return -2147467261 } // E_POINTER
+        let a = peek(riid)
+        let b = peek(riid + 8)
+        // The two interfaces the sink implements were stored next to the vtable.
+        if a == peek(this + SINK_IID) && b == peek(this + SINK_IID + 8) || a == peek(this + SINK_IID + 16) && b == peek(this + SINK_IID + 24) {
+            poke(out, this)
+            poke(this + SINK_REFS, peek(this + SINK_REFS) + 1)
+            return 0
+        }
+        poke(out, 0)
+        -2147467262 // E_NOINTERFACE
+    }
+}
+
+@c_fn("leech_sink_add_ref")
+pub fn sink_add_ref(this: u64) -> u32 {
+    provide { std.Unsafe } {
+        let n = peek(this + SINK_REFS) + 1
+        poke(this + SINK_REFS, n)
+        n.to_u32()
+    }
+}
+
+/// Leech frees the object itself after the operation ends, so a count of zero frees nothing.
+@c_fn("leech_sink_release")
+pub fn sink_release(this: u64) -> u32 {
+    provide { std.Unsafe } {
+        let n = peek(this + SINK_REFS).saturating_sub(1)
+        poke(this + SINK_REFS, n)
+        n.to_u32()
+    }
+}
+
+@c_fn("leech_sink_ok")
+pub fn sink_ok(this: u64) -> i32 { let _ = this; 0 }
+
+@c_fn("leech_sink_pre_delete")
+pub fn sink_pre_delete(this: u64, flags: u32, item: u64) -> i32 {
+    let _ = item
+    if recycle_allowed(flags) { return 0 }
+    provide { std.Unsafe } { poke(this + SINK_VETOED, 1) }
+    -2147467260 // E_ABORT: the shell would delete this item permanently.
+}
+
+@c_fn("leech_sink_post_delete")
+pub fn sink_post_delete(this: u64, flags: u32, item: u64, result: i32, created: u64) -> i32 {
+    let _ = flags
+    let _ = item
+    provide { std.Unsafe } {
+        poke(this + SINK_POSTED, 1)
+        poke(this + SINK_RESULT, result.to_i64().to_u64())
+        poke(this + SINK_RECYCLED, if created != 0 { 1 } else { 0 })
+    }
+    0
+}
+
+priv fn new_sink() -> u64 needs { Shell, std.Unsafe } {
+    let at = Shell.alloc(SINK_SIZE)
+    if at == 0 { return 0 }
+    for i in 0..(SINK_SIZE / 8) { poke(at + i * 8, 0) }
+    poke(at, at + SINK_VTABLE)
+    poke(at + SINK_REFS, 1)
+    let (a, b) = guid_words(iid_unknown())
+    let (c, d) = guid_words(iid_progress_sink())
+    poke(at + SINK_IID, a)
+    poke(at + SINK_IID + 8, b)
+    poke(at + SINK_IID + 16, c)
+    poke(at + SINK_IID + 24, d)
+    let ok = Shell.sym_ok().raw()
+    // IUnknown, then IFileOperationProgressSink in declaration order. Methods that only report
+    // progress return S_OK. On x64 the caller removes its arguments, so one function serves them.
+    let table: Vec<u64> = [Shell.sym_query().raw(), Shell.sym_add_ref().raw(), Shell.sym_release().raw()]
+    for _ in 3..11u64 { table.push(ok) }
+    table.push(Shell.sym_pre_delete().raw())
+    table.push(Shell.sym_post_delete().raw())
+    for _ in 13..19u64 { table.push(ok) }
+    for i in 0..table.len() { poke(at + SINK_VTABLE + i * 8, table[i]) }
+    at
+}
+
+priv fn method(object: u64, index: u64) -> u64 needs { std.Unsafe } { peek(peek(object) + index * 8) }
+
+priv fn hex(code: i32) -> str {
+    let v = code.to_i64().to_u64() & 0xFFFF_FFFF
+    let digits = "0123456789ABCDEF"
+    let out = "0x"
+    for i in 0..8u64 {
+        let n = (v >> (28 - 4 * i).to_u32()) & 0xF
+        out.push(digits[n..n + 1].clone())
+    }
+    out
+}
+
+/// Moves one folder to the Recycle Bin. Returns what went wrong, or "" once it is in the bin.
+fn windows_recycle(path: str) -> str needs { Shell, Com, Folder, std.Unsafe } {
+    if std.os.target_os() != 2 { return "The Recycle Bin is only on Windows" }
+    {
+        // COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE. Another apartment on this thread still works.
+        let init = Shell.co_init(0, 6)
+        defer { if init >= 0 { Shell.co_uninit() } }
+        let op: u64 = 0
+        let hr = Shell.co_create(clsid_file_operation().view_of(), 0, 1, iid_file_operation().view_of(), mut op)
+        if hr < 0 || op == 0 { return "Windows could not start the move (${hex(hr)})." }
+        defer { let _ = Com.call0(method(op, 2), op) }
+        // FOF_NO_UI | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE. No dialog can offer
+        // to delete permanently: the sink refuses that before the shell would ask.
+        let hr = Com.call1(method(op, 5), op, 0x0614 | 0x0040 | 0x0008_0000 | 0x0010_0000)
+        if hr < 0 { return "Windows could not prepare the move (${hex(hr)})." }
+        let wide = win_wide(path)
+        let item: u64 = 0
+        let hr = Shell.item_from_path(wide.view_of(), 0, iid_shell_item().view_of(), mut item)
+        if hr < 0 || item == 0 { return "Windows could not find this folder (${hex(hr)})." }
+        defer { let _ = Com.call0(method(item, 2), item) }
+        let sink = new_sink()
+        if sink == 0 { return "Out of memory" }
+        let cookie: u64 = 0
+        let hr = Com.call_out(method(op, 3), op, sink, mut cookie)
+        if hr < 0 { Shell.free(sink); return "Windows could not watch the move (${hex(hr)})." }
+        let hr = Com.call2(method(op, 18), op, item, 0)
+        let done = if hr < 0 { hr } else { Com.call0(method(op, 21), op) }
+        let aborted: u32 = 0
+        let _ = Com.call_flag(method(op, 22), op, mut aborted)
+        let _ = Com.call1(method(op, 4), op, cookie)
+        let vetoed = peek(sink + SINK_VETOED) != 0
+        let posted = peek(sink + SINK_POSTED) != 0
+        let result = (peek(sink + SINK_RESULT) & 0xFFFF_FFFF).to_u32().to_i32()
+        let recycled = peek(sink + SINK_RECYCLED) != 0
+        // The shell may still hold the sink until the operation is released, so only free it
+        // when nothing refers to it any more. Otherwise these few bytes stay allocated.
+        if peek(sink + SINK_REFS) <= 1 { Shell.free(sink) }
+        let gone = Folder.attributes(wide.view_of()) == 0xFFFF_FFFF
+        if vetoed { return "Windows would delete this permanently, not move it to the Recycle Bin. It may be too large for the bin, or the drive has none. Nothing was deleted." }
+        if posted && result >= 0 && recycled && gone { return "" }
+        if gone && !recycled { return "The folder is no longer here, but Windows did not report it in the Recycle Bin." }
+        let code = if done < 0 { done } else if result < 0 { result } else { hr }
+        let why = if code < 0 { " (${hex(code)})" } else if aborted != 0 { " (cancelled)" } else { "" }
+        "Windows could not move it to the Recycle Bin$why."
+    }
+}

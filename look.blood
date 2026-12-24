@@ -338,6 +338,7 @@ priv fn panel(a: App, mut v: ui.View<Msg>) {
             v.scroll("scanKinds", ui.Box { w: .Fixed(inner), h: .Fill }) { mut v => kinds(a, d, mut v, inner) }
             return
         }
+        if !a.report.is_empty() { bulk_report(a, mut v, inner); return }
         if a.bulk.review { bulk_review(a, mut v, inner); return }
         v.row("source", ui.Box { w: .Fixed(inner), gap: 5.0, h: .Fixed(28.0) }) { mut v =>
             let half = (inner - 5.0) * 0.5
@@ -535,7 +536,7 @@ priv fn bulk_review(a: App, mut v: ui.View<Msg>, w: f32) {
     }
     v.spacer("actionsGap", .Fill, .Fixed(12.0))
     if a.bulk.pending > 0 {
-        v.text("progress", "Moving to Trash · ${a.bulk.pending} left", font(mut v, 13.0, ui.FACE_MEDIUM, 0.9))
+        v.text("progress", "Moving to ${bin_name()} · ${a.bulk.pending} left", font(mut v, 13.0, ui.FACE_MEDIUM, 0.9))
         return
     }
     v.text("notice", "Check the paths before you confirm.", font(mut v, 12.0, ui.FACE_MEDIUM, 0.8))
@@ -543,8 +544,41 @@ priv fn bulk_review(a: App, mut v: ui.View<Msg>, w: f32) {
     v.row("confirm", ui.Box { w: .Fixed(w), gap: 8.0 }) { mut v =>
         v.button_box("back", "Back", .Fixed(70.0), .Fixed(34.0), control(mut v, false), .Up)
         let red = v.style(ui.Style { radius: 8.0, font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center), text_trim: .Cap, pad: ui.Insets.xy(2.0, 5.0), color: .Some(ink(BONE, 1.0)), bg: .Some(ink(FRESH, 1.0)), hover_bg: .Some(ink(0xec2a40, 1.0)) })
-        v.button_box("confirm", "Move $label to Trash", .Fixed(w - 78.0), .Fixed(34.0), red, .MoveBulk)
+        v.button_box("confirm", "Move $label to ${bin_name()}", .Fixed(w - 78.0), .Fixed(34.0), red, .MoveBulk)
     }
+}
+
+/// One line per folder after a bulk cleanup: where it went, or why it stayed.
+priv fn bulk_report(a: App, mut v: ui.View<Msg>, w: f32) {
+    let failed: u64 = 0
+    let moved: u64 = 0
+    for o in a.report { if o.problem == "" { moved += o.bytes } else { failed += 1 } }
+    v.text("report", if failed == 0 { "Cleanup done" } else { "Cleanup incomplete" }, font(mut v, 21.0, ui.FACE_SEMIBOLD, 1.0))
+    v.spacer("gap", .Fill, .Fixed(6.0))
+    let tail = if failed == 0 { "" } else { "  ·  $failed failed" }
+    let summary = "${size_text(moved)} moved to ${bin_name()}$tail"
+    v.text("summary", summary, font(mut v, 14.0, ui.FACE_MEDIUM, 0.84))
+    v.spacer("listGap", .Fill, .Fixed(14.0))
+    v.scroll("outcomes", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+        for i in 0..a.report.len() {
+            let o = a.report[i]
+            v.col("outcome$i", ui.Box { w: .Fixed(w), gap: 4.0, pad: ui.Insets { bottom: 14.0 } }) { mut v =>
+                v.row("line", ui.Box { w: .Fixed(w), gap: 6.0 }) { mut v =>
+                    let mark = if o.problem == "" { "✓" } else { "✕" }
+                    v.text("mark", mark, font(mut v, 13.0, ui.FACE_SEMIBOLD, if o.problem == "" { 0.9 } else { 1.0 }))
+                    let name = fit(mut v, o.name, w - 110.0, ui.Font.sized(13.0, ui.FACE_SEMIBOLD), .Middle)
+                    v.text("name", name, font(mut v, 13.0, ui.FACE_SEMIBOLD, 1.0))
+                    v.space()
+                    v.text("bytes", size_text(o.bytes), font(mut v, 13.0, ui.FACE_MEDIUM, 0.82))
+                }
+                let status = if o.problem == "" { "Moved to ${bin_name()}." } else { "Not moved: ${o.problem}" }
+                v.text_box("status", status, .Fixed(w), .Hug, font(mut v, 12.0, ui.FACE_MEDIUM, if o.problem == "" { 0.70 } else { 0.92 }))
+                v.text_box("path", o.path, .Fixed(w), .Hug, font(mut v, 12.0, ui.FACE_REGULAR, 0.60))
+            }
+        }
+    }
+    v.spacer("actionsGap", .Fill, .Fixed(12.0))
+    v.button_box("done", "Done", .Fixed(w), .Fixed(34.0), control(mut v, true), .CloseReport)
 }
 
 priv fn largest(a: App, d: Disk, mut v: ui.View<Msg>, w: f32) {
@@ -555,7 +589,7 @@ priv fn largest(a: App, d: Disk, mut v: ui.View<Msg>, w: f32) {
         if !a.filters.trees && a.note == "" {
             v.row("selection", ui.Box { w: .Fixed(w), h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
                 if a.bulk.nodes.is_empty() {
-                    v.text("help", if std.os.target_os() == 2 { "Select a folder to review in File Explorer" } else { "Check folders for bulk cleanup" }, font(mut v, 12.0, ui.FACE_MEDIUM, 0.8))
+                    v.text("help", "Check folders for bulk cleanup", font(mut v, 12.0, ui.FACE_MEDIUM, 0.8))
                 } else {
                     v.text("total", "${a.bulk.nodes.len()} selected · ${size_text(a.bulk_size())}", font(mut v, 12.0, ui.FACE_SEMIBOLD, 1.0))
                     v.space()
@@ -645,7 +679,7 @@ priv fn card(a: App, d: Disk, node: u32, mut v: ui.View<Msg>, w: f32) {
             let can_trash = d.can_trash(node)
             if can_trash {
                 let red = v.style(ui.Style { radius: 8.0, font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center), text_trim: .Cap, pad: ui.Insets.xy(2.0, 5.0), opacity: if a.reading { 0.4 } else { 1.0 }, color: .Some(ink(if a.armed { DEEP } else { BONE }, 1.0)), bg: .Some(if a.armed { ink(BONE, 1.0) } else { ink(FRESH, 1.0) }), hover_bg: .Some(if a.armed { ink(0xffffff, 1.0) } else { ink(0xec2a40, 1.0) }) })
-                let text = if a.reading { "Scanning…" } else if a.busy { "Moving…" } else if a.armed { "Confirm move to Trash" } else { "Move to Trash" }
+                let text = if a.reading { "Scanning…" } else if a.busy { "Moving…" } else if a.armed { "Confirm move to ${bin_name()}" } else { "Move to ${bin_name()}" }
                 v.button_box("drain", text, .Fixed(w - 34.0 - 84.0), .Fixed(34.0), red, .Drain)
             }
             v.button_box("reveal", if can_trash { "Reveal" } else if std.os.target_os() == 2 { "Show in File Explorer" } else if std.os.linux() { "Show parent" } else { "Show in Finder" }, .Fixed(if can_trash { 76.0 } else { w - 34.0 }), .Fixed(34.0), plain, .Reveal)

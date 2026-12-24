@@ -7,7 +7,15 @@ struct Bulk {
     pending: u64 = 0
     failed: u64 = 0
     moved: u64 = 0
+    /// One line per folder, in the order the worker answered.
+    outcomes: Vec<Outcome> = []
 }
+
+/// What happened to one folder of a cleanup. `problem` is "" when it moved.
+pub struct Outcome { name: str, path: str, bytes: u64, problem: str }
+
+/// Where removed folders go: the Recycle Bin on Windows, the Trash elsewhere.
+pub fn bin_name() -> str { if std.os.target_os() == 2 { "Recycle Bin" } else { "Trash" } }
 
 fn Disk.trash_job(d: Disk, node: u32) -> Job {
     let identity = if d.item_at(node) is .Some(ix) { d.items[ix].identity } else { FolderId {} }
@@ -15,7 +23,6 @@ fn Disk.trash_job(d: Disk, node: u32) -> Job {
 }
 
 fn Disk.can_trash(d: Disk, node: u32) -> bool {
-    if std.os.target_os() == 2 { return false }
     let .Some(ix) = d.item_at(node) else { return false }
     let it = d.items[ix]
     node != 0 && it.matched && it.kind.drains() && d.is_dir(node) && d.bloat(node) > 0
@@ -58,6 +65,7 @@ fn App.move_folders(mut a: App) {
 /// The worker sends one result per folder. Leave failures on disk and update the
 /// map once, after all replies arrive, including when only some moves succeed.
 fn App.folder_done(mut a: App, node: u32, problem: str) {
+    a.bulk.outcomes.push(Outcome { name: a.disk.name(node), path: path_text(a, node), bytes: a.disk.bytes(node), problem: problem.clone() })
     if problem == "" {
         a.bulk.moved += a.disk.bytes(node)
         a.disk.remove(node)
@@ -67,7 +75,10 @@ fn App.folder_done(mut a: App, node: u32, problem: str) {
     a.busy = false
     let bytes = a.bulk.moved
     let failed = a.bulk.failed
+    let outcomes = a.bulk.outcomes.clone()
     a.bulk = Bulk {}
-    a.note = if failed == 0 { "${size_text(bytes)} moved to Trash." } else { "${size_text(bytes)} moved · $failed failed." }
+    a.note = if failed == 0 { "${size_text(bytes)} moved to ${bin_name()}." } else { "${size_text(bytes)} moved · $failed failed." }
     a.after_trash(bytes)
+    // after_trash clears the selection, so show the result last.
+    a.report = outcomes
 }

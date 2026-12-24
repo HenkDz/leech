@@ -815,6 +815,15 @@ test "compact checkboxes, review and confirmation queue each folder once and rep
     a.take(.Trashed { node: 5, problem: "unavailable" })
     assert !a.busy && a.note.contains("1 failed") && a.bulk.nodes.is_empty()
     assert a.drained == 25_000_000 && a.disk.bytes(5) == 20_000_000 && a.results.len() == 4
+    // Each folder has its own result, which stays until the user closes it.
+    assert a.report.len() == 2 && a.report[0].path.ends_with("/project6") && a.report[0].problem == "" && a.report[0].bytes == 25_000_000
+    assert a.report[1].path.ends_with("/project5") && a.report[1].problem == "unavailable"
+    a.act(.ToggleFolder(4))
+    a.act(.Rescan)
+    assert a.bulk.nodes.is_empty() && a.jobs.len() == 2 && a.report.len() == 2
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    a.act(.CloseReport)
+    assert a.report.is_empty()
 }
 
 test "Windows root checks use whole folder names regardless of case" {
@@ -839,6 +848,15 @@ test "Windows uses the selected drive, normalizes separators and skips links and
     assert classify("go-build", "Local", "AppData", 0, 0, false) == Option.Some(Kind.Go)
 }
 
+/// The check each platform runs right before a move.
+priv fn unchanged(path: str, identity: FolderId) -> bool needs { std.os.Libc, Folder } {
+    if std.os.target_os() == 2 { windows_recheck(path, identity, Protected {}) == "" } else { same_folder(path, identity) }
+}
+
+priv fn move_dir(from: str, to: str) -> str needs { std.sys.Process } {
+    if std.os.target_os() == 2 { win_cmd(["move", win_path(from), win_path(to)]) } else { run_tool("mv", [from.clone(), to.clone()]) }
+}
+
 test "cleanup checks the scanned directory identity before moving a path" {
     provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("leech")?
@@ -853,30 +871,93 @@ test "cleanup checks the scanned directory identity before moving a path" {
         single.act(.Drain)
         let job = single.jobs[0]
         let .Trash { path, identity, .. } = job else { assert false; return }
-        assert same_folder(path, identity)
-        assert !same_folder(path, FolderId {})
-        assert !same_folder(path, FolderId { device: identity.device + 1, ..identity })
-        assert !same_folder(path, FolderId { ino: identity.ino + 1, ..identity })
-        assert !same_folder(path, FolderId { nanos: identity.nanos + 1, ..identity })
+        assert unchanged(path, identity)
+        assert !unchanged(path, FolderId {})
+        assert !unchanged(path, FolderId { device: identity.device + 1, ..identity })
+        assert !unchanged(path, FolderId { ino: identity.ino + 1, ..identity })
+        assert !unchanged(path, FolderId { nanos: identity.nanos + 1, ..identity })
         let a = App { place: root.clone(), disk: move d }
         let node = a.disk.items[0].node
         a.act(.ToggleFolder(node))
         a.act(.ReviewBulk)
         a.act(.MoveBulk)
-        assert a.jobs[0] is .Trash { identity: bulk_id, .. } && same_folder(path, bulk_id)
+        assert a.jobs[0] is .Trash { identity: bulk_id, .. } && unchanged(path, bulk_id)
         put("$root/.next/new-file")?
-        assert !same_folder(path, identity)
+        assert !unchanged(path, identity)
         let fresh = read_disk(root)
         let identity = fresh.items[0].identity
-        assert same_folder(path, identity)
-        assert run_tool("mv", [path.clone(), "$root/previous"]) == ""
-        assert !same_folder(path, identity)
-        assert run_tool("ln", ["-s", "$root/previous", path.clone()]) == ""
-        assert !same_folder(path, identity)
-        assert run_tool("mv", [path.clone(), "$root/link"]) == ""
+        assert unchanged(path, identity)
+        assert move_dir(path, "$root/previous") == ""
+        assert !unchanged(path, identity)
+        assert dir_link("$root/previous", path) == ""
+        assert !unchanged(path, identity)
+        assert move_dir(path, "$root/link") == ""
         put("$root/.next/new-data")?
-        assert !same_folder(path, identity)
+        assert !unchanged(path, identity)
     }
+}
+
+test "Windows cleanup refuses drive roots, system folders, profiles and links on the way" {
+    let system: Vec<str> = ["C:\\Windows", "C:\\Program Files\\"]
+    for p in ["C:", "C:/", "d:\\", "C:/windows", "c:\\WINDOWS\\Temp\\x", "C:/Program Files/app/node_modules", "D:/$$Recycle.Bin/S-1/x", "D:/System Volume Information/x"] { assert windows_protected(p, system) }
+    for p in ["C:/WindowsApps", "C:/src/Windows", "D:/work/node_modules"] { assert !windows_protected(p, system) }
+    if std.os.target_os() != 2 { return }
+    provide { std.sys.Host, std.os.Libc, Folder } {
+        let keep = protected_now()
+        assert keep.system_ids.len() > 0 && keep.home_id.ino != 0
+        for p in ["C:\\", "C:\\Windows\\Temp", "C:\\Program Files", "C:\\PROGRA~1\\x", "C:\\Users", win_path(keep.home), "\\\\server\\share\\x", "relative\\x"] {
+            let id = if win_stat(p) is .Some((id, _)) { id } else { FolderId {} }
+            assert windows_recheck(p, id, keep) != ""
+        }
+        let dir = std.r#test.TempDir.with_prefix("leech")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        put("$root/real/cache/file")?
+        let .Some((id, _)) = win_stat("$root/real/cache") else { assert false; return }
+        assert windows_recheck("$root/real/cache", id, keep) == ""
+        // The folder itself is unchanged, but a junction now leads to it.
+        assert dir_link("$root/real", "$root/way") == ""
+        assert windows_recheck("$root/way/cache", id, keep).contains("link")
+        // Whatever protects a folder protects what is inside it, however the path is spelled.
+        let .Some((above, _)) = win_stat("$root/real") else { assert false; return }
+        assert windows_recheck("$root/real/cache", id, Protected { system_ids: [above] }) != ""
+        assert windows_recheck("$root/real/cache", id, Protected { home_id: id }) != ""
+        let .Some((file, _)) = win_stat("$root/real/cache/file") else { assert false; return }
+        assert windows_recheck("$root/real/cache/file", file, keep) != ""
+    }
+}
+
+priv fn power(script: str) -> str needs { std.sys.Process } {
+    run_tool("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "$$ErrorActionPreference = 'Stop'; $script"])
+}
+
+/// Puts a folder back from the Recycle Bin, as Restore does in File Explorer.
+priv fn restore(path: str) -> str needs { std.sys.Process } {
+    let at = win_path(path)
+    power("$$bin = (New-Object -ComObject Shell.Application).Namespace(10); $$hit = @($$bin.Items() | Where-Object { [IO.Path]::Combine($$_.ExtendedProperty('System.Recycle.DeletedFrom'), $$_.Name) -eq '$at' }); if ($$hit.Count -ne 1) { throw 'not in the bin' }; $$hit[0].InvokeVerb('undelete'); for ($$i = 0; $$i -lt 50 -and -not (Test-Path -LiteralPath '$at'); $$i++) { Start-Sleep -Milliseconds 100 }; if (-not (Test-Path -LiteralPath '$at')) { throw 'not restored' }")
+}
+
+test "the Recycle Bin takes a folder that can be restored and refuses what it would delete" {
+    assert recycle_allowed(0x80) && recycle_allowed(0x82) && !recycle_allowed(0) && !recycle_allowed(2)
+    if std.os.target_os() != 2 { return }
+    provide { std.Unsafe } { provide { std.sys.Host, Folder, Shell, Com } {
+        let dir = std.r#test.TempDir.with_prefix("leech")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        put("$root/node_modules/a b/index.js")?
+        assert windows_recycle("$root/node_modules") == ""
+        assert !std.sys.Fs.exists("$root/node_modules")?
+        assert restore("$root/node_modules") == ""
+        assert std.sys.Fs.exists("$root/node_modules/a b/index.js")?
+        assert windows_recycle("$root/missing") != ""
+        // A sparse file that claims more than any bin holds takes almost no real space.
+        put("$root/huge/file")?
+        let made = power("Add-Type -Namespace L -Name N -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern bool DeviceIoControl(IntPtr h, uint c, IntPtr i, int n, IntPtr o, int m, out int r, IntPtr v);'.Replace([string][char]92, ''); $$f = [IO.File]::Open('${win_path(root)}\\huge\\file', 'Open'); $$r = 0; if (-not [L.N]::DeviceIoControl($$f.SafeFileHandle.DangerousGetHandle(), 0x900C4, [IntPtr]::Zero, 0, [IntPtr]::Zero, 0, [ref]$$r, [IntPtr]::Zero)) { throw 'not sparse' }; $$f.SetLength(8TB); $$f.Close()")
+        assert made == ""
+        let problem = windows_recycle("$root/huge")
+        assert problem.contains("permanently")
+        assert std.sys.Fs.exists("$root/huge/file")?
+    } }
 }
 
 test "folder shortcuts target the current map folder without an inspector" {
