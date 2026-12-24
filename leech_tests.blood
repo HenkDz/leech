@@ -939,7 +939,8 @@ priv fn make_sparse(path: str, size: str) -> str needs { std.sys.Process } {
 /// Puts a folder back from the Recycle Bin, as Restore does in File Explorer.
 priv fn restore(path: str) -> str needs { std.sys.Process } {
     let at = win_path(path)
-    power("$$bin = (New-Object -ComObject Shell.Application).Namespace(10); $$hit = @($$bin.Items() | Where-Object { [IO.Path]::Combine($$_.ExtendedProperty('System.Recycle.DeletedFrom'), $$_.Name) -eq '$at' }); if ($$hit.Count -ne 1) { throw 'not in the bin' }; $$hit[0].InvokeVerb('undelete'); for ($$i = 0; $$i -lt 50 -and -not (Test-Path -LiteralPath '$at'); $$i++) { Start-Sleep -Milliseconds 100 }; if (-not (Test-Path -LiteralPath '$at')) { throw 'not restored' }")
+    // The bin knows the long path, and %TEMP% can be a short one. The random folder name identifies it.
+    power("$$tail = [IO.Path]::Combine((Split-Path -Leaf (Split-Path '$at')), (Split-Path -Leaf '$at')); $$bin = (New-Object -ComObject Shell.Application).Namespace(10); $$hit = @($$bin.Items() | Where-Object { [IO.Path]::Combine((Split-Path -Leaf $$_.ExtendedProperty('System.Recycle.DeletedFrom')), $$_.Name) -eq $$tail }); if ($$hit.Count -ne 1) { throw 'not in the bin' }; $$hit[0].InvokeVerb('undelete'); for ($$i = 0; $$i -lt 50 -and -not (Test-Path -LiteralPath '$at'); $$i++) { Start-Sleep -Milliseconds 100 }; if (-not (Test-Path -LiteralPath '$at')) { throw 'not restored' }")
 }
 
 test "the Recycle Bin takes a folder that can be restored and refuses what it would delete" {
